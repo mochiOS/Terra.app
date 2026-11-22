@@ -456,7 +456,7 @@ impl Browser {
                     && self.tabs.iter().any(|t| {
                         t.id == *tab && t.document_navigation == *document && *document != 0
                     })
-                    && normalize_address(url).is_ok()
+                    && download_address(url)
                 {
                     let name: String = name
                         .chars()
@@ -490,6 +490,10 @@ impl Browser {
                 }
                 return;
             }
+            Event::DownloadCancelled { id } => {
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == *id && matches!(d.state, DownloadState::Active | DownloadState::Offered)) { d.state = DownloadState::Cancelled; }
+                return;
+            }
             Event::DownloadFinished { id } => {
                 if let Some(d) = self
                     .downloads
@@ -504,7 +508,7 @@ impl Browser {
                 if let Some(d) = self
                     .downloads
                     .iter_mut()
-                    .find(|d| d.id == *id && d.state == DownloadState::Active)
+                    .find(|d| d.id == *id && matches!(d.state, DownloadState::Active | DownloadState::Offered))
                 {
                     d.state = DownloadState::Failed(
                         message
@@ -1011,4 +1015,14 @@ mod tests {
         }
         assert_eq!(b.history.len(), MAX_HISTORY);
     }
+}
+
+// Blob addresses are download metadata tied to an authenticated source document.
+// They remain disallowed in the address bar and never grant filesystem authority.
+fn download_address(address: &str) -> bool {
+    normalize_address(address).is_ok()
+        || (address.len() <= 8192
+            && !address.chars().any(char::is_control)
+            && url::Url::parse(address)
+                .is_ok_and(|url| url.scheme() == "blob" && !url.path().is_empty()))
 }

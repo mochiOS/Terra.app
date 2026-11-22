@@ -82,6 +82,7 @@ pub(super) struct Frame {
     pub reference: *mut c_void,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct Api {
     pub size: u32,
     pub major: u32,
@@ -96,10 +97,42 @@ pub(super) struct Api {
     pub input: Option<unsafe extern "C" fn(*mut c_void, *const Input) -> u32>,
     pub acquire: Option<unsafe extern "C" fn(*mut c_void, *mut Frame) -> u32>,
     pub release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32>,
+    pub file_choose: Option<unsafe extern "C" fn(*mut c_void, u64, Bytes, Bytes, u32) -> u32>,
+    pub download_control: Option<unsafe extern "C" fn(*mut c_void, u64, u32) -> u32>,
+    pub download_read:
+        Option<unsafe extern "C" fn(*mut c_void, u64, u64, *mut u8, usize, *mut usize) -> u32>,
 }
 impl Api {
+    pub const V1_SIZE: usize = 96;
+    /// Copies the complete historical prefix and only complete optional fields.
+    /// The caller supplies a library-owned ABI table that remains linked.
+    pub unsafe fn copy_from_library(table: *const Api) -> Option<Self> {
+        if table.is_null() {
+            return None;
+        }
+        let size = unsafe { std::ptr::read(table.cast::<u32>()) } as usize;
+        if size < Self::V1_SIZE {
+            return None;
+        }
+        let mut result = std::mem::MaybeUninit::<Api>::zeroed();
+        let count = if size >= size_of::<Api>() {
+            size_of::<Api>()
+        } else {
+            Self::V1_SIZE
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                table.cast::<u8>(),
+                result.as_mut_ptr().cast::<u8>(),
+                count,
+            );
+        }
+        // Every scalar and Option<function pointer> admits zero. An incomplete
+        // optional extension is left entirely None, never partially copied.
+        Some(unsafe { result.assume_init() })
+    }
     pub fn compatible(&self) -> bool {
-        self.size as usize >= size_of::<Self>()
+        self.size as usize >= Self::V1_SIZE
             && self.major == 1
             && self.features & 1 != 0
             && self.create.is_some()
@@ -112,5 +145,6 @@ impl Api {
             && self.input.is_some()
             && self.acquire.is_some()
             && self.release.is_some()
+            && (self.features & 16 == 0 || (self.size as usize >= size_of::<Self>() && self.file_choose.is_some() && self.download_control.is_some() && self.download_read.is_some()))
     }
 }

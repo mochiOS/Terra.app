@@ -9,7 +9,7 @@ use appcore::viewkit::{
     view::{Constraints, MeasureContext, PaintContext},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     ffi::c_void,
     ptr,
@@ -22,13 +22,23 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod files;
+
 const TICK: Duration = Duration::from_millis(16);
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+#[derive(Clone, Copy, Default)]
+struct InputContext {
+    editable: bool,
+    private: bool,
+    caret: [f32; 4],
+}
 #[derive(Default)]
 struct PageState {
     size: AtomicU64,
     navigation: AtomicU64,
     image: Mutex<Option<ImageData>>,
+    input: Mutex<InputContext>,
+    input_busy: AtomicBool,
 }
 #[derive(Clone)]
 struct InputData {
@@ -63,6 +73,9 @@ enum Request {
     Browser(Command),
     Create(TabId, Arc<PageState>),
     Input(TabId, InputData),
+    FileChosen(TabId, u64, Option<appcore::DocumentFile>),
+    DownloadChosen(u64, Option<appcore::DocumentFile>),
+    Composition(TabId, appcore::viewkit::components::CompositionUpdate),
 }
 struct Page {
     id: TabId,
@@ -71,6 +84,9 @@ struct Page {
     focused: Cell<bool>,
     pressed: Cell<bool>,
     modifiers: Cell<u32>,
+    ime_enabled: bool,
+    ime: RefCell<appcore::viewkit::components::InputMethodClient>,
+    ime_document: Cell<u64>,
 }
 pub(super) struct Native {
     send: SyncSender<Request>,
@@ -78,13 +94,18 @@ pub(super) struct Native {
     pages: BTreeMap<TabId, Rc<Page>>,
     alive: Arc<AtomicBool>,
     zoom: bool,
+    transfers: bool,
+    ime: bool,
+    prompts: Rc<files::Prompts>,
+    downloads: BTreeMap<u64, String>,
     stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
     diagnostics: Arc<super::processes::Diagnostics>,
 }
 impl Native {
     /// Starts a session using a validated library-owned table that outlives the process.
     /// No engine object or borrowed callback pointer crosses the worker boundary.
-    pub(super) fn start(api: &'static Api) -> Result<Self, String> {
+    pub(super) fn start(api: Api) -> Result<Self, String> {
         if !api.compatible() || api.features & 8 == 0 {
             return Err("The installed WebKit library has an incompatible ABI.".into());
         }
@@ -96,15 +117,15 @@ impl Native {
         let stopped = stop.clone();
         let diagnostics = Arc::new(super::processes::Diagnostics::default());
         let observations = diagnostics.clone();
-        // Only the immutable, startup-linked function table crosses threads.
-        let address = api as *const Api as usize;
-        thread::Builder::new()
+        // The normalized function table is owned by the worker; the actual
+        // engine functions remain startup-linked for the process lifetime.
+        let worker = thread::Builder::new()
             .name("Terra WebKit".into())
             .spawn(move || {
                 // SAFETY: table is validated and remains startup-linked for process lifetime.
                 unsafe {
                     worker(
-                        &*(address as *const Api),
+                        &api,
                         requests,
                         output,
                         stopped,
@@ -120,7 +141,12 @@ impl Native {
             pages: BTreeMap::new(),
             alive,
             zoom: api.features & 2 != 0,
+            ime: api.features & 4 != 0,
+            transfers: api.features & 16 != 0 && api.file_choose.is_some() && api.download_control.is_some() && api.download_read.is_some(),
+            prompts: Rc::new(files::Prompts::default()),
+            downloads: BTreeMap::new(),
             stop,
+            worker: Some(worker),
             diagnostics,
         })
     }
@@ -137,11 +163,20 @@ impl Engine for Native {
     fn features(&self) -> Features {
         Features {
             zoom: self.zoom,
+            downloads: self.transfers,
             ..Features::default()
         }
     }
     fn send(&mut self, command: Command) -> Result<(), String> {
         match command {
+            Command::AcceptDownload(id) if self.transfers => {
+                let name = self.downloads.get(&id).ok_or("This download is no longer available.")?;
+                self.prompts.download(id, name, self.send.clone())
+            }
+            Command::CancelDownload(id) if self.transfers => {
+                self.downloads.remove(&id);
+                self.enqueue(Request::DownloadChosen(id, None))
+            }
             Command::Create(id) => {
                 if id == 0 || self.pages.contains_key(&id) {
                     return Err("Invalid page identity.".into());
@@ -157,6 +192,9 @@ impl Engine for Native {
                         focused: Cell::new(false),
                         pressed: Cell::new(false),
                         modifiers: Cell::new(0),
+                        ime_enabled: self.ime,
+                        ime: RefCell::new(Default::default()),
+                        ime_document: Cell::new(0),
                     }),
                 );
                 Ok(())
@@ -182,8 +220,66 @@ impl Engine for Native {
         }
     }
     fn poll(&mut self) -> Option<Event> {
-        if let Ok(event) = self.events.try_recv() {
-            return Some(event);
+        if self
+            .pages
+            .values()
+            .any(|p| p.state.input_busy.swap(false, Ordering::AcqRel))
+        {
+            return Some(Event::FileOperationFailed {
+                message: "WebKit is busy. Please try that input again.".into(),
+            });
+        }
+        for _ in 0..64 {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            match event {
+                Event::InputContext {
+                    tab,
+                    document,
+                    editable,
+                    private,
+                    caret,
+                } => {
+                    if let Some(page) = self
+                        .pages
+                        .get(&tab)
+                        .filter(|p| p.state.navigation.load(Ordering::Acquire) == document)
+                    {
+                        if let Ok(mut input) = page.state.input.lock() {
+                            *input = InputContext {
+                                editable,
+                                private,
+                                caret,
+                            };
+                        }
+                    }
+                }
+                Event::FileChooserRequested { tab, document, id } => {
+                    let current = self
+                        .pages
+                        .get(&tab)
+                        .is_some_and(|p| p.state.navigation.load(Ordering::Acquire) == document);
+                    if !current || self.prompts.upload(tab, id, self.send.clone()).is_err() {
+                        let _ = self.enqueue(Request::FileChosen(tab, id, None));
+                        return Some(Event::FileOperationFailed {
+                            message: "The file request expired or another file panel is open."
+                                .into(),
+                        });
+                    }
+                }
+                Event::DownloadOffered { id, ref name, .. } => {
+                    self.downloads.insert(id, name.clone());
+                    return Some(event);
+                }
+                Event::DownloadFinished { id }
+                | Event::DownloadCancelled { id }
+                | Event::DownloadFailed { id, .. } => {
+                    self.downloads.remove(&id);
+                    return Some(event);
+                }
+                other => return Some(other),
+            }
         }
         if !self.available() {
             for (&id, p) in &self.pages {
@@ -195,6 +291,14 @@ impl Engine for Native {
         }
         None
     }
+    fn overlay(&self) -> Option<Rc<dyn View>> {
+        self.prompts.visible().then(|| {
+            Rc::new(files::Overlay {
+                prompts: self.prompts.clone(),
+                sender: self.send.clone(),
+            }) as Rc<dyn View>
+        })
+    }
     fn page(&self, tab: TabId) -> Option<Rc<dyn View>> {
         self.pages.get(&tab).map(|v| v.clone() as Rc<dyn View>)
     }
@@ -205,6 +309,17 @@ impl Engine for Native {
 impl Drop for Native {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                eprintln!("Terra: engine shutdown exceeded its deadline.");
+            }
+        }
     }
 }
 impl View for Page {
@@ -224,6 +339,20 @@ impl View for Page {
                     .paint(b, c);
             }
         }
+        if self.ime_enabled && self.focused.get() {
+            if let Ok(input) = self.state.input.try_lock() {
+                if input.editable && !input.private {
+                    let [x, y, width, height] = input.caret;
+                    let anchor = Rect::new(
+                        b.origin.x + x.clamp(0., b.size.width),
+                        b.origin.y + y.clamp(0., b.size.height),
+                        width.max(1.).min(b.size.width),
+                        height.max(1.).min(b.size.height),
+                    );
+                    self.ime.borrow_mut().paint_candidates(anchor, c);
+                }
+            }
+        }
         // Page is a focusable native viewport, not a set of host HTML controls.
         let mut node = AccessibilityNode::new(AccessibilityRole::Group, b);
         node.focusable = true;
@@ -231,6 +360,84 @@ impl View for Page {
         c.record_accessibility(node);
     }
     fn handle_event(&self, b: Rect, e: &ViewEvent, c: &mut EventContext<'_>) -> EventResult {
+        let document = self.state.navigation.load(Ordering::Acquire);
+        if self.ime_document.replace(document) != document {
+            self.ime.borrow_mut().reset();
+        }
+        if self.focused.get()
+            && matches!(e, ViewEvent::KeyPressed { key: Key::Character('v' | 'V'), modifiers } if modifiers.shortcut())
+        {
+            if let Some(text) = appcore::viewkit::platform::clipboard::text() {
+                // Pasted bytes are already committed; do not romanize them.
+                let previous = self.ime.borrow().clone();
+                let request = if self.ime_enabled {
+                    let mut update = self
+                        .ime
+                        .borrow_mut()
+                        .process(&ViewEvent::FocusChanged { focused: false }, false)
+                        .unwrap_or_default();
+                    self.ime.borrow_mut().reset();
+                    update.committed.push_str(&text);
+                    update.preedit.clear();
+                    update.forward_event = false;
+                    Request::Composition(self.id, update)
+                } else {
+                    Request::Input(
+                        self.id,
+                        InputData {
+                            kind: 7,
+                            text,
+                            ..Default::default()
+                        },
+                    )
+                };
+                return if self.send.try_send(request).is_ok() {
+                    EventResult::Consumed
+                } else {
+                    *self.ime.borrow_mut() = previous;
+                    self.state.input_busy.store(true, Ordering::Release);
+                    c.request_redraw();
+                    EventResult::Ignored
+                };
+            }
+        }
+        if self.ime_enabled && self.focused.get() {
+            let context = self
+                .state
+                .input
+                .lock()
+                .map(|input| *input)
+                .unwrap_or_default();
+            if context.editable {
+                let lost_focus = matches!(e, ViewEvent::PointerFocusRequested { position } if !b.contains(*position))
+                    || matches!(e, ViewEvent::KeyboardFocusRequested { bounds } if *bounds != Some(b));
+                let blur = ViewEvent::FocusChanged { focused: false };
+                let previous = self.ime.borrow().clone();
+                let update = self
+                    .ime
+                    .borrow_mut()
+                    .process(if lost_focus { &blur } else { e }, context.private);
+                if let Some(update) = update {
+                    let forward = update.forward_event;
+                    if self
+                        .send
+                        .try_send(Request::Composition(self.id, update))
+                        .is_err()
+                    {
+                        *self.ime.borrow_mut() = previous;
+                        self.state.input_busy.store(true, Ordering::Release);
+                        c.request_redraw();
+                        return EventResult::Ignored;
+                    }
+                    c.request_redraw();
+                    if !forward {
+                        return EventResult::Consumed;
+                    }
+                }
+            } else {
+                self.ime.borrow_mut().reset();
+            }
+        }
         let mut input = InputData {
             modifiers: self.modifiers.get(),
             ..InputData::default()
@@ -323,6 +530,11 @@ impl View for Page {
                     Key::ArrowUp => 82,
                     Key::PageUp => 75,
                     Key::PageDown => 78,
+                    Key::Character(ch) if modifiers.control() || modifiers.super_key() => {
+                        let ch = ch.to_ascii_lowercase();
+                        if !ch.is_ascii_lowercase() { return EventResult::Ignored; }
+                        u32::from(ch) - u32::from('a') + 4
+                    }
                     _ => return EventResult::Ignored,
                 };
             }
@@ -381,13 +593,25 @@ unsafe extern "C" fn notification(user: *mut c_void, event: *const Notification)
     if e.kind == 7 && e.view == 1 {
         cb.diagnostics.process_exit_reported.store(true, Ordering::Release);
     }
+    if e.kind == 13 {
+        if let Some(event) = input_context_event(e.view, e.navigation, &text) {
+            cb.queue.push_back(event);
+        }
+        return;
+    }
+    if (8..=12).contains(&e.kind) {
+        if let Some(event) = file_event(e.kind, e.view, e.navigation, &text) {
+            cb.queue.push_back(event);
+        }
+        return;
+    }
     let event = match e.kind {
         2 => Event::Committed {
             tab: e.view,
             navigation: e.navigation,
             url: text,
             title: String::new(),
-            security: Security::Unknown,
+            security: if e.history & 8 != 0 { Security::Secure } else if e.history & 16 != 0 { Security::Insecure } else { Security::Unknown },
             can_back: e.history & 1 != 0,
             can_forward: e.history & 2 != 0,
         },
@@ -408,6 +632,52 @@ unsafe extern "C" fn notification(user: *mut c_void, event: *const Notification)
         _ => return,
     };
     cb.queue.push_back(event);
+}
+fn input_context_event(tab: TabId, document: NavigationId, payload: &str) -> Option<Event> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let mut caret = [0.; 4];
+    for (index, name) in ["x", "y", "width", "height"].iter().enumerate() {
+        let number = value.get(name)?.as_f64()?;
+        if !number.is_finite() || number.abs() > 1_000_000. {
+            return None;
+        }
+        caret[index] = number as f32;
+    }
+    Some(Event::InputContext {
+        tab,
+        document,
+        editable: value.get("editable")?.as_bool()?,
+        private: value.get("private")?.as_bool()?,
+        caret,
+    })
+}
+fn file_event(kind: u32, tab: TabId, document: NavigationId, payload: &str) -> Option<Event> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let id = value
+        .get("id")?
+        .as_u64()
+        .filter(|id| *id > 0 && *id <= 1024)?;
+    Some(match kind {
+        8 => Event::FileChooserRequested { tab, document, id },
+        9 => Event::DownloadOffered {
+            id,
+            tab,
+            document,
+            url: value.get("url")?.as_str()?.to_owned(),
+            name: value.get("name")?.as_str()?.to_owned(),
+            total: value.get("total")?.as_u64().filter(|n| *n > 0),
+        },
+        10 => Event::DownloadProgress {
+            id,
+            received: value.get("received")?.as_u64()?,
+        },
+        11 => Event::DownloadReady { id },
+        12 => Event::DownloadFailed {
+            id,
+            message: value.get("message")?.as_str()?.to_owned(),
+        },
+        _ => return None,
+    })
 }
 struct WorkerPage {
     raw: *mut c_void,
@@ -530,6 +800,7 @@ unsafe fn worker(
     let status = unsafe { api.create.unwrap()(&options, &mut context) };
     helpers.diagnostics.observe(2);
     let mut pages = BTreeMap::<TabId, WorkerPage>::new();
+    let mut downloads = BTreeMap::<u64, appcore::DocumentFile>::new();
     let mut shutdown = false;
     while !shutdown && !stop.load(Ordering::Acquire) {
         for _ in 0..64 {
@@ -593,6 +864,49 @@ unsafe fn worker(
                         }
                     }
                 }
+                Ok(Request::Composition(id, update)) => {
+                    if let Some(page) = pages.get(&id) {
+                        for (kind, text) in [(9, update.committed), (8, update.preedit)] {
+                            if kind == 9 && text.is_empty() { continue; }
+                            let input = Input { size: size_of::<Input>() as u32, kind, flags: 0, modifiers: 0, x: 0., y: 0., dx: 0., dy: 0., key: 0, button: 0, text: Bytes::new(&text), start: 0, end: text.len() as u32 };
+                            let status = unsafe { api.input.unwrap()(page.raw, &input) };
+                            if status != 0 { callback.queue.push_back(Event::FileOperationFailed { message: format!("WebKit could not apply text input (status {status}).") }); break; }
+                        }
+                    }
+                }
+                Ok(Request::FileChosen(id, request, file)) => {
+                    if let Some(page) = pages.get(&id) {
+                        if let Some(choose) = api.file_choose {
+                            let empty = Bytes::new("");
+                            let result = file.map(|file| {
+                                let name = file.path().file_name().and_then(|s| s.to_str()).unwrap_or("Upload").to_owned();
+                                file.read_limited(files::LIMIT).map(|bytes| (name, bytes)).map_err(|e| e.to_string())
+                            }).transpose();
+                            match result {
+                                Ok(Some((name, bytes))) => {
+                                    let result = unsafe { choose(page.raw, request, Bytes::new(&name), Bytes { data: bytes.as_ptr(), len: bytes.len() }, 1) };
+                                    if result != 0 { callback.queue.push_back(Event::FileOperationFailed { message: format!("The file could not be uploaded (WebKit status {result}).") }); }
+                                }
+                                other => {
+                                    unsafe { choose(page.raw, request, empty, empty, 0) };
+                                    if let Err(message) = other { callback.queue.push_back(Event::FileOperationFailed { message: format!("The selected file could not be read: {message}") }); }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Request::DownloadChosen(id, file)) => {
+                    if let Some(control) = api.download_control {
+                        if let Some(file) = file {
+                            let result = unsafe { control(context, id, 1) };
+                            if result == 0 { downloads.insert(id, file); }
+                            else { callback.queue.push_back(Event::DownloadFailed { id, message: format!("The download could not start (WebKit status {result}).") }); unsafe { control(context, id, 2) }; }
+                        } else {
+                            unsafe { control(context, id, 2) }; downloads.remove(&id);
+                            callback.queue.push_back(Event::DownloadCancelled { id });
+                        }
+                    }
+                }
                 Ok(Request::Input(id, event)) => {
                     if let Some(p) = pages.get(&id) {
                         let input = Input {
@@ -615,7 +929,16 @@ unsafe fn worker(
                 }
             }
         }
-        while let Some(event) = callback.queue.pop_front() {
+        while let Some(mut event) = callback.queue.pop_front() {
+            if let Event::DownloadReady { id } = event {
+                let result = downloads.remove(&id).ok_or_else(|| "The download destination is no longer available.".to_owned())
+                    .and_then(|file| unsafe { files::save_download(api, context, id, &file) });
+                if let Some(control) = api.download_control { unsafe { control(context, id, 3) }; }
+                event = match result { Ok(()) => Event::DownloadFinished { id }, Err(message) => Event::DownloadFailed { id, message } };
+            } else if let Event::DownloadFailed { id, .. } = event {
+                downloads.remove(&id);
+                if let Some(control) = api.download_control { unsafe { control(context, id, 2) }; }
+            }
             match output.try_send(event) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(e)) => {
@@ -933,10 +1256,13 @@ mod worker_tests {
         input: Some(input),
         acquire: Some(acquire),
         release: Some(release),
+        file_choose: None,
+        download_control: None,
+        download_read: None,
     };
     #[test]
     fn worker_preserves_ids_copies_frames_releases_leases_and_quiesces() {
-        let mut engine = Native::start(&API).unwrap();
+        let mut engine = Native::start(API).unwrap();
         engine.send(Command::Create(42)).unwrap();
         engine
             .send(Command::Navigate {
@@ -987,8 +1313,152 @@ mod worker_tests {
         drop(retained_page);
     }
     #[test]
+    fn brokered_download_is_finished_only_after_the_destination_is_written() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        unsafe extern "C" fn read(
+            _: *mut c_void,
+            _: u64,
+            offset: u64,
+            out: *mut u8,
+            capacity: usize,
+            count: *mut usize,
+        ) -> u32 {
+            match MODE.load(Ordering::SeqCst) {
+                1 => return 6,
+                2 => {
+                    unsafe { *count = capacity + 1 };
+                    return 0;
+                }
+                _ => {}
+            }
+            let data = b"downloaded content";
+            let offset = (offset as usize).min(data.len());
+            let length = capacity.min(data.len() - offset);
+            unsafe {
+                std::ptr::copy_nonoverlapping(data[offset..].as_ptr(), out, length);
+                *count = length;
+            }
+            0
+        }
+        let api = Api {
+            download_read: Some(read),
+            ..API
+        };
+        let root = std::env::temp_dir().join(format!("terra-download-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("selected.txt");
+        let file = appcore::DocumentFile::create(&path).unwrap();
+        for mode in [1, 2, 0] {
+            std::fs::write(&path, b"old content").unwrap();
+            MODE.store(mode, Ordering::SeqCst);
+            let result = unsafe { files::save_download(&api, ptr::null_mut(), 9, &file) };
+            if mode == 0 {
+                result.unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"downloaded content");
+            } else {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), b"old content");
+            }
+        }
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn file_events_require_structured_ids_and_keep_their_source_document() {
+        assert!(file_event(9, 1, 3, "not JSON").is_none());
+        assert!(
+            file_event(
+                9,
+                1,
+                3,
+                r#"{"id":0,"url":"https://example.test","name":"file","total":0}"#
+            )
+            .is_none()
+        );
+        assert!(file_event(9, 1, 3, r#"{"id":1,"url":false,"name":"file","total":0}"#).is_none());
+        assert!(matches!(
+            file_event(8, 4, 17, r#"{"id":2}"#),
+            Some(Event::FileChooserRequested {
+                tab: 4,
+                document: 17,
+                id: 2
+            })
+        ));
+        assert!(matches!(
+            file_event(
+                9,
+                4,
+                17,
+                r#"{"id":2,"url":"https://example.test/file","name":"file.txt","total":0}"#
+            ),
+            Some(Event::DownloadOffered {
+                total: None,
+                tab: 4,
+                document: 17,
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn transport_status_comes_from_engine_validation_flags() {
+        for (history, expected) in [
+            (0, Security::Unknown),
+            (8, Security::Secure),
+            (16, Security::Insecure),
+        ] {
+            let mut cb = Callback {
+                queue: VecDeque::new(),
+                local: BTreeMap::new(),
+                overflow: false,
+                #[cfg(feature = "engine-probe")]
+                diagnostics: Default::default(),
+            };
+            let event = Notification {
+                size: size_of::<Notification>() as u32,
+                kind: 2,
+                view: 1,
+                navigation: 2,
+                status: 0,
+                history,
+                text: Bytes::new("https://example.test"),
+            };
+            unsafe { notification((&mut cb as *mut Callback).cast(), &event) };
+            assert!(
+                matches!(cb.queue.pop_front(), Some(Event::Committed { security, .. }) if security == expected)
+            );
+        }
+    }
+    #[test]
+    fn historical_and_partial_api_tables_never_read_optional_fields() {
+        let legacy = Api {
+            size: Api::V1_SIZE as u32,
+            ..API
+        };
+        let mut storage = [0u64; 13];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&legacy as *const Api).cast::<u8>(),
+                storage.as_mut_ptr().cast::<u8>(),
+                Api::V1_SIZE,
+            );
+        }
+        let copy = unsafe { Api::copy_from_library(storage.as_ptr().cast()) }.unwrap();
+        assert!(copy.compatible());
+        assert!(copy.file_choose.is_none());
+        assert!(copy.download_read.is_none());
+        storage[0] = (storage[0] & !u64::from(u32::MAX)) | 104;
+        let partial = unsafe { Api::copy_from_library(storage.as_ptr().cast()) }.unwrap();
+        assert!(partial.compatible());
+        assert!(partial.file_choose.is_none());
+        storage[0] = (storage[0] & !u64::from(u32::MAX)) | 95;
+        assert!(unsafe { Api::copy_from_library(storage.as_ptr().cast()) }.is_none());
+        assert!(unsafe { Api::copy_from_library(std::ptr::null()) }.is_none());
+    }
+    #[test]
     fn c_layouts_match_the_major_one_x86_64_contract() {
-        assert_eq!(size_of::<Api>(), 96);
+        assert_eq!(size_of::<Api>(), 120);
+        assert_eq!(std::mem::offset_of!(Api, file_choose), 96);
         assert_eq!(size_of::<Options>(), 56);
         assert_eq!(size_of::<Notification>(), 48);
         assert_eq!(size_of::<Operation>(), 40);
@@ -1047,7 +1517,7 @@ pub(super) fn run_probe(api: &'static Api) -> Result<(), String> {
         || unsafe { libc::dup2(stderr.as_raw_fd(), 1) } < 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    let mut engine = match Native::start(api) {
+    let mut engine = match Native::start(*api) {
         Ok(engine) => engine,
         Err(error) => {
             writeln!(log, "TERRA-ENGINE FAIL {error}").map_err(|e| e.to_string())?;

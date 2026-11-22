@@ -112,6 +112,27 @@ pub(crate) enum Event {
         name: String,
         total: Option<u64>,
     },
+    InputContext {
+        tab: TabId,
+        document: NavigationId,
+        editable: bool,
+        private: bool,
+        caret: [f32; 4],
+    },
+    FileChooserRequested {
+        tab: TabId,
+        document: NavigationId,
+        id: u64,
+    },
+    FileOperationFailed {
+        message: String,
+    },
+    DownloadReady {
+        id: u64,
+    },
+    DownloadCancelled {
+        id: u64,
+    },
     DownloadProgress {
         id: u64,
         received: u64,
@@ -186,6 +207,10 @@ pub(crate) trait Engine {
     /// A worker-backed adapter must arrange a deadline or platform wakeup when
     /// events become ready; None must not strand pending engine work.
     fn next_poll_at(&self) -> Option<Instant>;
+    /// Native file selection is composed above the browser content, not painted by a web page.
+    fn overlay(&self) -> Option<Rc<dyn View>> {
+        None
+    }
 }
 
 /// Honest default backend: it neither fetches data nor fabricates documents.
@@ -228,13 +253,10 @@ pub(crate) fn connect() -> Box<dyn Engine> {
         let mut table = std::ptr::null();
         // SAFETY: negotiation returns a library-owned immutable table. Validate
         // its prefix before dereferencing the complete function table.
-        let result = unsafe { mwk_get_api(1, size_of::<abi::Api>(), &mut table) };
-        if result == 0 && !table.is_null() {
-            let prefix = table.cast::<u32>();
-            if unsafe { *prefix } as usize >= size_of::<abi::Api>()
-                && unsafe { *prefix.add(1) } == 1
-            {
-                match native::Native::start(unsafe { &*table }) {
+        let result = unsafe { mwk_get_api(1, abi::Api::V1_SIZE, &mut table) };
+        if result == 0 {
+            if let Some(api) = unsafe { abi::Api::copy_from_library(table) } {
+                match native::Native::start(api) {
                     Ok(engine) => return Box::new(engine),
                     Err(error) => eprintln!("Terra: {error}"),
                 }

@@ -9,6 +9,10 @@
 <h1>Terra Engine Check</h1>
 <p>This local page is rendered by WebKit.</p>
 <label>Keyboard input <input placeholder="Type here"></label>
+<label>Password input <input type="password" autocomplete="off"></label>
 <button onclick="this.textContent='JavaScript works'">Test JavaScript</button>
+<p><label>Choose a file <input id="upload" type="file" onchange="const output=this.nextElementSibling; if(this.files[0]) this.files[0].arrayBuffer().then(data => output.textContent=this.files[0].name+': read '+data.byteLength+' bytes').catch(error => output.textContent=error.message); else output.textContent='Cancelled'"><span>No file selected</span></label></p>
+<p><a id="download" download="terra-check.txt">Save test file</a></p>
+<script>document.getElementById('download').href = URL.createObjectURL(new Blob(['Terra download check\n'], {type: 'text/plain'}));</script>
 <section><p>Scroll down to check page input.</p></section>
 <p>End of page</p>

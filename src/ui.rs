@@ -296,6 +296,9 @@ impl Core {
         for n in 0..64 {
             let event = self.engine.borrow_mut().poll();
             let Some(event) = event else { break };
+            if let crate::engine::Event::FileOperationFailed { message } = event {
+                *self.feedback.borrow_mut() = Some(message); context.request_redraw_at(std::time::Instant::now()); continue;
+            }
             if let crate::engine::Event::OpenTabRequested {
                 source,
                 document,
@@ -316,6 +319,7 @@ impl Core {
                 }
                 continue;
             }
+            if matches!(&event, crate::engine::Event::DownloadOffered { .. }) { self.panel.set(Panel::Downloads); }
             let editing = self
                 .address_state
                 .is_focused()
@@ -1082,8 +1086,14 @@ impl View for BrowserView {
             }
         }
         self.content(c.theme, b.size.width).paint(b, c);
+        if let Some(overlay) = self.core.engine.borrow().overlay() {
+            overlay.paint(b, c);
+        }
     }
     fn handle_event(&self, b: Rect, e: &ViewEvent, c: &mut EventContext<'_>) -> EventResult {
+        if let Some(overlay) = self.core.engine.borrow().overlay() {
+            return overlay.handle_event(b, e, c);
+        }
         if let ViewEvent::ContextMenuResult {
             request_id,
             command_id,

@@ -3,8 +3,9 @@
 Native browser chrome built with AppCore and ViewKit. WebKit is a separately
 installed library, never embedded in Terra. The optional `webkit-engine` native
 build connects the major-1 `libwebkit.so.1` ABI. Default and Linux previews remain
-shell-only. The native connection has contract tests; mochiOS process/rendering
-validation is still pending, so this is not a claim of working web access yet.
+shell-only. A previous candidate passed the native engine probe. The file/IME workflow
+extensions have host contracts and native build checks; they still require a
+fresh VM/physical-browser test and do not inherit that earlier runtime pass.
 
 ## Browser features
 
@@ -77,11 +78,40 @@ page adapter; `abi.rs` mirrors the reviewed C layout. All engine calls occur on
 one worker thread. Painting reads retained immutable frames and records the next
 viewport size; it never dispatches WebKit or waits for rendering.
 
-The initial adapter supports navigation, history commands, zoom, pointer/scroll,
-committed text and basic keyboard input. Find, Reader, printing, downloads, page
-accessibility and full IME composition are not advertised. TLS status remains
-Unknown until the engine provides validated transport information. No HTTPS
-padlock is inferred from an address. Unsupported operations return errors.
+The adapter supports navigation, history commands, zoom, pointer/scroll,
+committed text, native mochiOS IME composition and brokered file workflows.
+Tabs within one browser context share an ephemeral network session, including
+cookies/authentication; session cookies are not persisted across app restarts.
+Find, Reader, printing and page accessibility are not advertised. TLS status is
+reported only from WebKit's certificate-verification result; an HTTPS string does
+not create a padlock. Certificate failures are surfaced without accepting them.
+Unsupported operations return errors.
+
+Native upload requests open AppCore's OpenPanel. Its selected DocumentFile is
+read on the engine worker; only those approved bytes and a basename are staged
+for the existing tmp-authorized helpers. No user-directory path or broader
+filesystem authority is delegated. This first version selects one file and
+limits a file to 64 MiB, with 128 MiB/32 retained upload staging entries per
+browser context. Staging uses private 0700 directories and 0600 files; normal
+context shutdown removes it. Abrupt process/system termination is not a promise
+of immediate cleanup of the OS temporary area.
+
+Downloads are offered in the native Downloads panel. Save opens SavePanel;
+only after destination selection does the engine receive acceptance and a
+worker-owned temporary destination. Transfers are limited to 64 MiB and 16
+outstanding downloads; progress is throttled. Completion is reported after the
+broker-selected DocumentFile has been successfully written and synchronized,
+not merely when WebKit finishes the temporary transfer. Cancellation and I/O
+failures remain explicit. Blob URLs are metadata scoped to a source document,
+not address-bar navigation or file authority.
+
+The major-1 C table retains its original 96-byte x86_64 prefix and appends three
+file-transfer operations (120 bytes total). The historical prefix remains usable for ordinary browsing;
+file transfers activate only when the engine provides the complete extension
+and feature bit. Existing System engines do not gain these new features merely
+by updating Terra. No engine package is installed by Terra.
+IME candidates reuse ViewKit's InputMethodClient; password-purpose fields bypass
+candidate lookup. Ctrl+V inserts committed clipboard text without romanizing it.
 
 `terra:///engine-check` is the sole local test address. Its bundled UTF-8 HTML is
 sent through the host-only Load HTML command with an opaque origin; no arbitrary
