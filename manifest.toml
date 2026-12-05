@@ -23,7 +23,7 @@ kind = "application"
 requires = [
     "ipc.client",
     "ipc.server",
-    "window.create",
+    "window.create", "settings.read",
     "fs.read.user",
     "fs.write.user",
     "clipboard.read",
