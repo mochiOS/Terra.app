@@ -1,8 +1,10 @@
 //! Pure browser session state. No UI callbacks or network operations.
 use crate::engine::{Command, Event, NavigationId, Security, TabId};
+use appcore::localization::Language;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub(crate) const DEFAULT_GROUP: &str = "Default";
 const MAX_TABS: usize = 64;
 const MAX_HISTORY: usize = 200;
 const MAX_CLOSED: usize = 16;
@@ -46,7 +48,7 @@ impl Tab {
             can_forward: false,
             security: Security::Unknown,
             pinned: false,
-            group: "Default".into(),
+            group: DEFAULT_GROUP.into(),
             zoom: 100,
             find: None,
             find_pending: false,
@@ -54,15 +56,15 @@ impl Tab {
         }
     }
     /// Returns the current engine title or a concise native tab placeholder.
-    pub fn title(&self) -> &str {
+    pub fn title(&self, language: Language) -> &str {
         self.document
             .as_ref()
             .map(|d| d.title.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(if self.error.is_some() {
-                "Page Unavailable"
+                language.text("Page Unavailable", "ページを表示できません")
             } else {
-                "New Tab"
+                language.text("New Tab", "新しいタブ")
             })
     }
 }
@@ -96,9 +98,9 @@ pub(crate) enum SearchProvider {
 }
 impl SearchProvider {
     /// User-visible provider name.
-    pub fn label(self) -> &'static str {
+    pub fn label(self, language: Language) -> &'static str {
         match self {
-            Self::None => "Address only",
+            Self::None => language.text("Address only", "アドレスのみ"),
             Self::Google => "Google",
             Self::DuckDuckGo => "DuckDuckGo",
             Self::Bing => "Bing",
@@ -145,7 +147,7 @@ impl Browser {
             bookmarks: vec![],
             history: vec![],
             reading_list: vec![],
-            groups: vec!["Default".into()],
+            groups: vec![DEFAULT_GROUP.into()],
             search: SearchProvider::None,
             restore_session: true,
             downloads: vec![],
@@ -940,7 +942,7 @@ mod tests {
             document: n,
             title: "Updated title".into(),
         });
-        assert_eq!(b.tab().title(), "Updated title");
+        assert_eq!(b.tab().title(Language::English), "Updated title");
     }
     #[test]
     fn tab_closing_preserves_selection_and_reopen_uses_a_new_identity() {

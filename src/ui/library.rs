@@ -1,6 +1,14 @@
 //! Native browser libraries and page tools. All page operations cross Engine.
 use super::*;
 impl Core {
+    fn group_label<'a>(&self, group: &'a str) -> &'a str {
+        if group == crate::browser::DEFAULT_GROUP {
+            self.language.text(group, "デフォルト")
+        } else {
+            group
+        }
+    }
+
     pub(super) fn tab_options(&self) -> Vec<(&'static str, Action, bool)> {
         let b = self.browser.borrow();
         let visible = b.visible_tabs();
@@ -9,29 +17,29 @@ impl Core {
         let right =
             position + 1 < visible.len() && b.tabs[visible[position + 1]].pinned == b.tab().pinned;
         vec![
-            ("Duplicate Tab", Action::Duplicate, true),
+            (self.language.text("Duplicate Tab", "タブを複製"), Action::Duplicate, true),
             (
                 if b.tab().pinned {
-                    "Unpin Tab"
+                    self.language.text("Unpin Tab", "タブの固定を解除")
                 } else {
-                    "Pin Tab"
+                    self.language.text("Pin Tab", "タブを固定")
                 },
                 Action::Pin,
                 true,
             ),
-            ("Move Tab Left", Action::Move(-1), left),
-            ("Move Tab Right", Action::Move(1), right),
+            (self.language.text("Move Tab Left", "タブを左へ移動"), Action::Move(-1), left),
+            (self.language.text("Move Tab Right", "タブを右へ移動"), Action::Move(1), right),
             (
-                "Close Other Tabs",
+                self.language.text("Close Other Tabs", "ほかのタブを閉じる"),
                 Action::ClosePeers(false),
                 !b.peer_tabs(false).is_empty(),
             ),
             (
-                "Close Tabs to the Right",
+                self.language.text("Close Tabs to the Right", "右側のタブを閉じる"),
                 Action::ClosePeers(true),
                 !b.peer_tabs(true).is_empty(),
             ),
-            ("Close Tab", Action::Close(b.tab().id), true),
+            (self.language.text("Close Tab", "タブを閉じる"), Action::Close(b.tab().id), true),
         ]
     }
     fn tab_actions_menu(&self) -> Rc<MenuButton> {
@@ -49,7 +57,7 @@ impl Core {
                 return menu.clone();
             }
         }
-        let mut menu = MenuButton::new("Tab Actions", SymbolName::More);
+        let mut menu = MenuButton::new(self.language.text("Tab Actions", "タブの操作"), SymbolName::More);
         for (label, action, enabled) in options {
             if enabled {
                 let pending = self.pending.clone();
@@ -301,7 +309,7 @@ impl Core {
                     self.find_text.set_focused(true);
                 } else {
                     *self.feedback.borrow_mut() =
-                        Some("Find on Page requires a connected engine and a loaded page.".into());
+                        Some(self.language.text("Find on Page requires a connected engine and a loaded page.", "ページを読み込んでから、ページ内検索を行ってください。").into());
                 }
             }
             Action::FindNext(backwards) => {
@@ -453,14 +461,14 @@ impl BrowserView {
     pub(super) fn library_panel(&self) -> VStack {
         let panel = self.core.panel.get();
         let title = match panel {
-            Panel::Bookmarks => "Bookmarks",
-            Panel::History => "History",
-            Panel::ReadingList => "Reading List",
-            Panel::Tabs => "Tabs",
-            Panel::Downloads => "Downloads",
-            Panel::Settings => "Browser Settings",
-            Panel::BookmarkEditor => "Bookmark",
-            Panel::GroupEditor => "New Tab Group",
+            Panel::Bookmarks => self.core.language.text("Bookmarks", "ブックマーク"),
+            Panel::History => self.core.language.text("History", "履歴"),
+            Panel::ReadingList => self.core.language.text("Reading List", "リーディングリスト"),
+            Panel::Tabs => self.core.language.text("Tabs", "タブ"),
+            Panel::Downloads => self.core.language.text("Downloads", "ダウンロード"),
+            Panel::Settings => self.core.language.text("Browser Settings", "ブラウザー設定"),
+            Panel::BookmarkEditor => self.core.language.text("Bookmark", "ブックマーク"),
+            Panel::GroupEditor => self.core.language.text("New Tab Group", "新しいタブグループ"),
             Panel::None => "",
         };
         let mut toolbar = ActionToolbar::new(self.core.panel_toolbar.clone())
@@ -468,20 +476,20 @@ impl BrowserView {
             .trailing(
                 Action::ClosePanel,
                 self.core
-                    .icon("Close Sidebar", SymbolName::X, Action::ClosePanel),
+                    .icon(self.core.language.text("Close Sidebar", "サイドバーを閉じる"), SymbolName::X, Action::ClosePanel),
             );
         if panel == Panel::Bookmarks {
             toolbar = toolbar.leading(
                 Action::AddBookmark,
                 self.core
-                    .icon("Add Bookmark", SymbolName::Plus, Action::AddBookmark),
+                    .icon(self.core.language.text("Add Bookmark", "ブックマークを追加"), SymbolName::Plus, Action::AddBookmark),
             );
         }
         if panel == Panel::History {
             toolbar = toolbar.leading(
                 Action::ClearHistory,
                 self.core
-                    .button("Clear", None, Action::ClearHistory)
+                    .button(self.core.language.text("Clear", "消去"), None, Action::ClearHistory)
                     .enabled(!self.core.browser.borrow().history.is_empty()),
             );
         }
@@ -499,9 +507,9 @@ impl BrowserView {
                 self.core
                     .button(
                         if saved {
-                            "Remove Current Page"
+                            self.core.language.text("Remove Current Page", "現在のページを削除")
                         } else {
-                            "Add Current Page"
+                            self.core.language.text("Add Current Page", "現在のページを追加")
                         },
                         None,
                         Action::ToggleReading,
@@ -512,69 +520,67 @@ impl BrowserView {
         match panel {
             Panel::GroupEditor => {
                 body = body
-                    .child(Text::label("Group name"))
+                    .child(Text::label(self.core.language.text("Group name", "グループ名")))
                     .child(
                         TextField::with_interaction(self.core.bookmark_title.clone())
-                            .placeholder("Work, Research, …"),
+                            .placeholder(self.core.language.text("Work, Research, …", "仕事、調べものなど")),
                     )
                     .child(
                         self.core
-                            .button("Create Tab Group", None, Action::CreateGroup)
+                            .button(self.core.language.text("Create Tab Group", "タブグループを作成"), None, Action::CreateGroup)
                             .style(ButtonStyle::Primary),
                     );
             }
             Panel::BookmarkEditor => {
                 body = body
-                    .child(Text::label("Name"))
+                    .child(Text::label(self.core.language.text("Name", "名前")))
                     .child(
                         TextField::with_interaction(self.core.bookmark_title.clone())
-                            .placeholder("Bookmark name"),
+                            .placeholder(self.core.language.text("Bookmark name", "ブックマーク名")),
                     )
-                    .child(Text::label("Address"))
+                    .child(Text::label(self.core.language.text("Address", "アドレス")))
                     .child(
                         TextField::with_interaction(self.core.bookmark_url.clone())
                             .placeholder("https://example.org"),
                     )
                     .child(
                         self.core
-                            .button("Save Bookmark", None, Action::SaveBookmark)
+                            .button(self.core.language.text("Save Bookmark", "ブックマークを保存"), None, Action::SaveBookmark)
                             .style(ButtonStyle::Primary),
                     );
             }
             Panel::Settings => {
                 let b = self.core.browser.borrow();
-                let mut provider = Picker::new(b.search.label());
-                for (index, label) in ["Address only", "Google", "DuckDuckGo", "Bing"]
+                let mut provider = Picker::new(b.search.label(self.core.language));
+                for (index, search) in [SearchProvider::None, SearchProvider::Google, SearchProvider::DuckDuckGo, SearchProvider::Bing]
                     .into_iter()
                     .enumerate()
                 {
                     let pending = self.core.pending.clone();
-                    provider = provider.option(label, move || {
+                    provider = provider.option(search.label(self.core.language), move || {
                         enqueue(&pending, Action::SearchProvider(index as u8))
                     });
                 }
-                body=body.child(Text::label("Search engine")).child(provider)
-                    .child(Text::caption("Searches are sent only when you submit. No online suggestions are requested.").tone(TextTone::Secondary))
-                    .child(self.core.button(if b.restore_session {"Restore Previous Tabs: On"} else {"Restore Previous Tabs: Off"},None,Action::ToggleRestore))
-                    .child(Text::caption("Saved tabs reopen as addresses. A page is loaded only by the connected browsing engine.").tone(TextTone::Secondary));
+                body=body.child(Text::label(self.core.language.text("Search engine", "検索エンジン"))).child(provider)
+                    .child(Text::caption(self.core.language.text("Searches are sent only when you submit. No online suggestions are requested.", "検索を実行したときだけ入力内容を送信します。")).tone(TextTone::Secondary))
+                    .child(self.core.button(if b.restore_session {self.core.language.text("Restore Previous Tabs: On", "前回のタブを復元する")} else {self.core.language.text("Restore Previous Tabs: Off", "前回のタブを復元しない")},None,Action::ToggleRestore))
+                    .child(Text::caption(self.core.language.text("Saved tabs reopen as addresses. A page is loaded only by the connected browsing engine.", "保存したタブのアドレスを復元します。ページの読み込みにはブラウザーエンジンへの接続が必要です。")).tone(TextTone::Secondary));
             }
             Panel::Downloads => {
-                body=body.child(Text::caption("Downloads require a connected engine. File saving uses the system file broker.").tone(TextTone::Secondary));
+                body=body.child(Text::caption(self.core.language.text("Downloads require a connected engine. File saving uses the system file broker.", "ダウンロードにはブラウザーエンジンへの接続が必要です。")).tone(TextTone::Secondary));
                 let b = self.core.browser.borrow();
                 for download in b.downloads.iter().rev() {
                     let status = match &download.state {
-                        DownloadState::Offered => "Ready to download".into(),
-                        DownloadState::Active => format!(
-                            "{} bytes received{}",
-                            download.received,
-                            download
-                                .total
-                                .map(|n| format!(" of {n}"))
-                                .unwrap_or_default()
-                        ),
-                        DownloadState::Finished => "Complete".into(),
-                        DownloadState::Failed(e) => format!("Failed: {e}"),
-                        DownloadState::Cancelled => "Cancelled".into(),
+                        DownloadState::Offered => self.core.language.text("Ready to download", "ダウンロードできます").into(),
+                        DownloadState::Active => match (self.core.language, download.total) {
+                            (Language::English, Some(total)) => format!("{} of {total} bytes received", download.received),
+                            (Language::English, None) => format!("{} bytes received", download.received),
+                            (Language::Japanese, Some(total)) => format!("{total} バイト中 {} バイト受信", download.received),
+                            (Language::Japanese, None) => format!("{} バイト受信", download.received),
+                        },
+                        DownloadState::Finished => self.core.language.text("Complete", "完了").into(),
+                        DownloadState::Failed(e) => format!("{}\n{e}", self.core.language.text("Download failed", "ダウンロードに失敗しました")),
+                        DownloadState::Cancelled => self.core.language.text("Cancelled", "キャンセル済み").into(),
                     };
                     body = body
                         .child(Text::label(&download.name))
@@ -588,7 +594,7 @@ impl BrowserView {
                         DownloadState::Offered => {
                             body = body.child(
                                 self.core
-                                    .button("Save…", None, Action::AcceptDownload(download.id))
+                                    .button(self.core.language.text("Save…", "保存…"), None, Action::AcceptDownload(download.id))
                                     .enabled(self.core.engine.borrow().features().downloads),
                             );
                         }
@@ -606,28 +612,28 @@ impl BrowserView {
                         DownloadState::Offered | DownloadState::Active
                     ) {
                         body = body.child(self.core.button(
-                            "Cancel",
+                            self.core.language.text("Cancel", "キャンセル"),
                             None,
                             Action::CancelDownload(download.id),
                         ));
                     }
                 }
                 if b.downloads.is_empty() {
-                    body = body.child(Text::body("No downloads."));
+                    body = body.child(Text::body(self.core.language.text("No downloads.", "ダウンロードはありません。")));
                 }
                 body = body.child(
                     self.core
-                        .button("Clear Finished", None, Action::ClearDownloads),
+                        .button(self.core.language.text("Clear Finished", "完了済みを消去"), None, Action::ClearDownloads),
                 );
             }
             _ => {
                 if panel == Panel::Tabs {
                     let b = self.core.browser.borrow();
-                    let mut groups = Picker::new(&b.tab().group);
+                    let mut groups = Picker::new(self.core.group_label(&b.tab().group));
                     for group in &b.groups {
                         let pending = self.core.pending.clone();
                         let group = group.clone();
-                        groups = groups.option(group.clone(), move || {
+                        groups = groups.option(self.core.group_label(&group).to_owned(), move || {
                             enqueue(&pending, Action::SelectGroup(group.clone()))
                         });
                     }
@@ -638,11 +644,11 @@ impl BrowserView {
                                 .child(groups.layout().flex_grow(1.0))
                                 .child(self.core.tab_actions_menu()),
                         )
-                        .child(self.core.button("New Tab Group…", None, Action::NewGroup));
+                        .child(self.core.button(self.core.language.text("New Tab Group…", "タブグループを追加…"), None, Action::NewGroup));
                 }
                 body = body.child(
                     TextField::with_interaction(self.core.library_query.clone())
-                        .placeholder("Search this list"),
+                        .placeholder(self.core.language.text("Search this list", "一覧を検索")),
                 );
                 let query = self.core.library_query.value().to_lowercase();
                 let b = self.core.browser.borrow();
@@ -655,8 +661,8 @@ impl BrowserView {
                                 Entry {
                                     title: format!(
                                         "{}{}",
-                                        if t.pinned { "Pinned · " } else { "" },
-                                        t.title()
+                                        if t.pinned { self.core.language.text("Pinned · ", "固定済み · ") } else { "" },
+                                        t.title(self.core.language)
                                     ),
                                     url: t
                                         .document
@@ -709,7 +715,7 @@ impl BrowserView {
                             .child(
                                 self.core
                                     .navigation_icon(
-                                        "Edit Bookmark",
+                                        self.core.language.text("Edit Bookmark", "ブックマークを編集"),
                                         SymbolName::Pencil,
                                         Action::EditBookmark(entry.url.clone()),
                                     )
@@ -719,7 +725,7 @@ impl BrowserView {
                             .child(
                                 self.core
                                     .navigation_icon(
-                                        "Remove Bookmark",
+                                        self.core.language.text("Remove Bookmark", "ブックマークを削除"),
                                         SymbolName::X,
                                         Action::RemoveBookmark(entry.url),
                                     )
@@ -730,7 +736,7 @@ impl BrowserView {
                         row = row.child(
                             self.core
                                 .navigation_icon(
-                                    "Remove from Reading List",
+                                    self.core.language.text("Remove from Reading List", "リーディングリストから削除"),
                                     SymbolName::X,
                                     Action::RemoveReading(entry.url),
                                 )
@@ -743,9 +749,9 @@ impl BrowserView {
                 if count == 0 {
                     body = body.child(
                         Text::body(if query.is_empty() {
-                            "Nothing saved here yet."
+                            self.core.language.text("Nothing saved here yet.", "保存済みのページはありません。")
                         } else {
-                            "No matching pages."
+                            self.core.language.text("No matching pages.", "一致するページはありません。")
                         })
                         .tone(TextTone::Secondary),
                     );
@@ -768,16 +774,16 @@ impl BrowserView {
         let mut content = VStack::new()
             .alignment(StackAlignment::Stretch)
             .gap(StackGap::Medium)
-            .child(Text::styled("Start Page", TextRole::TitleLarge))
+            .child(Text::styled(self.core.language.text("Start Page", "スタートページ"), TextRole::TitleLarge))
             .child(self.core.button(
-                "Search or Enter Address",
+                self.core.language.text("Search or Enter Address", "検索またはアドレスを入力"),
                 Some(SymbolName::Search),
                 Action::EditAddress,
             ));
         if !b.tab().draft.is_empty() {
             content = content
                 .child(self.core.button(
-                    "Open Saved Page",
+                    self.core.language.text("Open Saved Page", "保存したページを開く"),
                     None,
                     Action::Open(b.tab().draft.clone()),
                 ))
@@ -790,15 +796,15 @@ impl BrowserView {
         content = content.child(
             HStack::new()
                 .gap(StackGap::Small)
-                .child(self.core.button("Bookmarks", None, Action::Bookmarks))
-                .child(self.core.button("Reading List", None, Action::ReadingList))
-                .child(self.core.button("History", None, Action::History)),
+                .child(self.core.button(self.core.language.text("Bookmarks", "ブックマーク"), None, Action::Bookmarks))
+                .child(self.core.button(self.core.language.text("Reading List", "リーディングリスト"), None, Action::ReadingList))
+                .child(self.core.button(self.core.language.text("History", "履歴"), None, Action::History)),
         );
         if b.bookmarks.is_empty() {
             content = content
-                .child(Text::body("Keep your favourite websites here.").tone(TextTone::Secondary))
+                .child(Text::body(self.core.language.text("Keep your favourite websites here.", "よく見るサイトをここに保存できます。")).tone(TextTone::Secondary))
                 .child(self.core.button(
-                    "Add a Bookmark…",
+                    self.core.language.text("Add a Bookmark…", "ブックマークを追加…"),
                     Some(SymbolName::Plus),
                     Action::AddBookmark,
                 ));
@@ -824,7 +830,7 @@ impl BrowserView {
         }
         if !self.core.engine.borrow().available() {
             content = content.child(
-                Text::caption("The browsing engine is not connected. Pages cannot load yet.")
+                Text::caption(self.core.language.text("The browsing engine is not connected. Pages cannot load yet.", "ブラウザーエンジンに接続してから、ページを開いてください。"))
                     .tone(TextTone::Secondary),
             );
         }
@@ -834,18 +840,21 @@ impl BrowserView {
         let field = FindInput(self.core.clone());
         let b = self.core.browser.borrow();
         let status = if b.tab().find_pending {
-            "Searching…".into()
+            self.core.language.text("Searching…", "検索中…").into()
         } else {
             b.tab()
                 .find
                 .map(|(_, current, total)| {
                     if total == 0 {
-                        "No matches".into()
+                        self.core.language.text("No matches", "一致する項目はありません").into()
                     } else {
-                        format!("{current} of {total}")
+                        match self.core.language {
+                            Language::English => format!("{current} of {total}"),
+                            Language::Japanese => format!("{total}件中{current}件目"),
+                        }
                     }
                 })
-                .unwrap_or_else(|| "Press Return to find".into())
+                .unwrap_or_else(|| self.core.language.text("Press Return to find", "Enterキーで検索").into())
         };
         Toolbar::new(
             HStack::new()
@@ -853,18 +862,18 @@ impl BrowserView {
                 .child(field.layout().flex_grow(1.0))
                 .child(Text::caption(status))
                 .child(self.core.navigation_icon(
-                    "Previous Match",
+                    self.core.language.text("Previous Match", "前の一致箇所"),
                     SymbolName::ArrowBackward,
                     Action::FindNext(true),
                 ))
                 .child(self.core.navigation_icon(
-                    "Next Match",
+                    self.core.language.text("Next Match", "次の一致箇所"),
                     SymbolName::ArrowForward,
                     Action::FindNext(false),
                 ))
                 .child(
                     self.core
-                        .navigation_icon("Close Find", SymbolName::X, Action::CloseFind),
+                        .navigation_icon(self.core.language.text("Close Find", "ページ内検索を閉じる"), SymbolName::X, Action::CloseFind),
                 ),
         )
     }
@@ -875,7 +884,7 @@ impl FindInput {
     fn field(&self) -> TextField {
         let pending = self.0.pending.clone();
         TextField::with_interaction(self.0.find_text.clone())
-            .placeholder("Find on page")
+            .placeholder(self.0.language.text("Find on page", "ページ内を検索"))
             .on_submit(move || enqueue(&pending, Action::FindNext(false)))
     }
 }
