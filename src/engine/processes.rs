@@ -123,6 +123,10 @@ pub(super) struct Diagnostics {
     pub phase: AtomicU32,
     #[cfg(feature = "engine-probe")]
     pub process_exit_reported: AtomicBool,
+    #[cfg(feature = "engine-probe")]
+    pub kill_sent: AtomicI32,
+    #[cfg(feature = "engine-probe")]
+    pub kill_reaped: AtomicBool,
     pub web: AtomicU32,
     pub network: AtomicU32,
     pub live: AtomicU32,
@@ -158,13 +162,24 @@ impl Helpers {
         {
             let pid = self.diagnostics.kill.swap(0, Ordering::AcqRel);
             if pid > 0 {
-                if let Err(e) = self.registry.terminate(pid) {
-                    self.error = Some(format!("Owned helper termination failed: {e}"));
+                match self.registry.entries.get_mut(&pid) {
+                    Some(entry) if !entry.exited => match entry.child.terminate() {
+                        Ok(()) => self.diagnostics.kill_sent.store(pid, Ordering::Release),
+                        Err(e) => self.error = Some(format!("Owned helper termination failed: {e}")),
+                    },
+                    _ => self.error = Some(format!("No running owned helper for PID {pid}")),
                 }
             }
         }
         if let Err(e) = self.registry.reap() {
             self.error = Some(format!("Could not reap a WebKit helper: {e}"));
+        }
+        #[cfg(feature = "engine-probe")]
+        {
+            let pid = self.diagnostics.kill_sent.load(Ordering::Acquire);
+            if self.registry.entries.get(&pid).is_some_and(|entry| entry.exited) {
+                self.diagnostics.kill_reaped.store(true, Ordering::Release);
+            }
         }
         self.update_live();
     }

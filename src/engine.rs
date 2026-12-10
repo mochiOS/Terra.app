@@ -246,40 +246,31 @@ mod processes;
 pub(crate) fn connect() -> Box<dyn Engine> {
     #[cfg(all(target_os = "mochios", feature = "webkit-engine"))]
     {
-        #[link(name = "webkit")]
-        unsafe extern "C" {
-            fn mwk_get_api(major: u32, size: usize, output: *mut *const abi::Api) -> u32;
+        match linked_api().and_then(native::Native::start) {
+            Ok(engine) => return Box::new(engine),
+            Err(error) => eprintln!("Terra: {error}"),
         }
-        let mut table = std::ptr::null();
-        // SAFETY: negotiation returns a library-owned immutable table. Validate
-        // its prefix before dereferencing the complete function table.
-        let result = unsafe { mwk_get_api(1, abi::Api::V1_SIZE, &mut table) };
-        if result == 0 {
-            if let Some(api) = unsafe { abi::Api::copy_from_library(table) } {
-                match native::Native::start(api) {
-                    Ok(engine) => return Box::new(engine),
-                    Err(error) => eprintln!("Terra: {error}"),
-                }
-            }
-        }
-        eprintln!("Terra: WebKit ABI negotiation failed (status {result}).");
     }
     Box::new(Unavailable)
 }
 
-#[cfg(all(target_os = "mochios", feature = "engine-probe"))]
-pub(crate) fn run_probe() -> Result<(), String> {
+#[cfg(all(target_os = "mochios", feature = "webkit-engine"))]
+fn linked_api() -> Result<abi::Api, String> {
     #[link(name = "webkit")]
     unsafe extern "C" {
         fn mwk_get_api(major: u32, size: usize, output: *mut *const abi::Api) -> u32;
     }
     let mut table = std::ptr::null();
-    let result = unsafe { mwk_get_api(1, size_of::<abi::Api>(), &mut table) };
-    if result != 0
-        || table.is_null()
-        || unsafe { *table.cast::<u32>() } < size_of::<abi::Api>() as u32
-    {
+    let result = unsafe { mwk_get_api(1, abi::Api::V1_SIZE, &mut table) };
+    if result != 0 {
         return Err(format!("Native ABI negotiation failed: {result}"));
     }
-    native::run_probe(unsafe { &*table })
+    // The library may only provide the original v1 prefix.
+    unsafe { abi::Api::copy_from_library(table) }
+        .ok_or_else(|| "WebKit returned an incomplete ABI table".to_owned())
+}
+
+#[cfg(all(target_os = "mochios", feature = "engine-probe"))]
+pub(crate) fn run_probe() -> Result<(), String> {
+    native::run_probe(linked_api()?)
 }

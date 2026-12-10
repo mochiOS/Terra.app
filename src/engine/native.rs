@@ -1065,6 +1065,10 @@ mod tests {
         assert!(!diagnostics.process_exit_reported.load(Ordering::Acquire));
         event.kind = 7;
         event.text = Bytes::new("a different process-exit explanation");
+        event.view = 2;
+        unsafe { notification((&mut callback as *mut Callback).cast(), &event) };
+        assert!(!diagnostics.process_exit_reported.load(Ordering::Acquire));
+        event.view = 1;
         unsafe { notification((&mut callback as *mut Callback).cast(), &event) };
         assert!(diagnostics.process_exit_reported.load(Ordering::Acquire));
     }
@@ -1488,7 +1492,7 @@ fn probe_allocation_failure(layout: std::alloc::Layout) {
 }
 
 #[cfg(feature = "engine-probe")]
-pub(super) fn run_probe(api: &'static Api) -> Result<(), String> {
+pub(super) fn run_probe(api: Api) -> Result<(), String> {
     use std::io::Write;
     let mut log = std::fs::OpenOptions::new()
         .write(true)
@@ -1517,7 +1521,7 @@ pub(super) fn run_probe(api: &'static Api) -> Result<(), String> {
         || unsafe { libc::dup2(stderr.as_raw_fd(), 1) } < 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    let mut engine = match Native::start(*api) {
+    let mut engine = match Native::start(api) {
         Ok(engine) => engine,
         Err(error) => {
             writeln!(log, "TERRA-ENGINE FAIL {error}").map_err(|e| e.to_string())?;
@@ -1577,23 +1581,40 @@ pub(super) fn run_probe(api: &'static Api) -> Result<(), String> {
                 && diagnostics.network.load(Ordering::Acquire) > 0
             {
                 writeln!(log, "HELPERS + IPC + FRAME PASS").map_err(|e| e.to_string())?;
-                diagnostics.kill.store(
-                    diagnostics.web_pid.load(Ordering::Acquire),
-                    Ordering::Release,
-                );
-                let deadline = Instant::now() + Duration::from_secs(15);
+                let pid = diagnostics.web_pid.load(Ordering::Acquire);
+                if pid <= 0 || diagnostics.process_exit_reported.load(Ordering::Acquire) {
+                    return Err("Web process unavailable before termination test".into());
+                }
+                let started = Instant::now();
+                let deadline = started + Duration::from_secs(15);
+                diagnostics.kill.store(pid, Ordering::Release);
+                let mut last = None;
                 while Instant::now() < deadline {
                     while let Some(event) = engine.poll() {
                         writeln!(log, "AFTER TERMINATION: {event:?}").map_err(|e| e.to_string())?;
                     }
-                    if diagnostics.process_exit_reported.load(Ordering::Acquire) {
+                    let state = (
+                        diagnostics.kill_sent.load(Ordering::Acquire) == pid,
+                        diagnostics.kill_reaped.load(Ordering::Acquire),
+                        diagnostics.process_exit_reported.load(Ordering::Acquire),
+                    );
+                    if last != Some(state) {
+                        let (sent, reaped, notified) = state;
+                        writeln!(log, "WEB EXIT pid={pid} elapsed_ms={} sent={sent} reaped={reaped} notified={notified}", started.elapsed().as_millis())
+                            .map_err(|e| e.to_string())?;
+                        last = Some(state);
+                    }
+                    if state == (true, true, true) {
                         writeln!(log, "ABNORMAL EXIT REPORTED: native process-exited event")
                             .map_err(|e| e.to_string())?;
                         return Ok(());
                     }
                     thread::sleep(TICK);
                 }
-                return Err("Web process termination was not reported".into());
+                return Err(format!("Web process exit timed out after 15s (pid={pid}, sent={}, reaped={}, notified={})",
+                    diagnostics.kill_sent.load(Ordering::Acquire) == pid,
+                    diagnostics.kill_reaped.load(Ordering::Acquire),
+                    diagnostics.process_exit_reported.load(Ordering::Acquire)));
             }
             thread::sleep(TICK);
         }
