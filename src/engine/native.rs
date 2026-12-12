@@ -25,6 +25,28 @@ use std::{
 mod files;
 
 const TICK: Duration = Duration::from_millis(16);
+// ViewKit polls by repainting the window. Keep dispatch on its own clock,
+// but avoid repainting the same page at 60 Hz while helpers are starting.
+const IDLE_POLL: Duration = Duration::from_millis(100);
+const ACTIVE_WINDOW: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct PaintCadence {
+    active_until: Cell<Option<Instant>>,
+}
+impl PaintCadence {
+    fn next(&self, now: Instant, changed: bool) -> Instant {
+        if changed {
+            self.active_until.set(Some(now + ACTIVE_WINDOW));
+        }
+        if self.active_until.get().is_some_and(|until| now < until) {
+            now + TICK
+        } else {
+            now + IDLE_POLL
+        }
+    }
+}
+
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Copy, Default)]
 struct InputContext {
@@ -39,6 +61,7 @@ struct PageState {
     image: Mutex<Option<ImageData>>,
     input: Mutex<InputContext>,
     input_busy: AtomicBool,
+    activity: AtomicBool,
 }
 #[derive(Clone)]
 struct InputData {
@@ -92,6 +115,7 @@ pub(super) struct Native {
     send: SyncSender<Request>,
     events: Receiver<Event>,
     pages: BTreeMap<TabId, Rc<Page>>,
+    cadence: PaintCadence,
     alive: Arc<AtomicBool>,
     zoom: bool,
     transfers: bool,
@@ -139,6 +163,7 @@ impl Native {
             send,
             events,
             pages: BTreeMap::new(),
+            cadence: PaintCadence::default(),
             alive,
             zoom: api.features & 2 != 0,
             ime: api.features & 4 != 0,
@@ -213,6 +238,7 @@ impl Engine for Native {
                 if let Some((id, nav)) = generation {
                     if let Some(p) = self.pages.get(&id) {
                         p.state.navigation.store(nav, Ordering::Release);
+                        p.state.activity.store(true, Ordering::Release);
                     }
                 }
                 Ok(())
@@ -303,7 +329,14 @@ impl Engine for Native {
         self.pages.get(&tab).map(|v| v.clone() as Rc<dyn View>)
     }
     fn next_poll_at(&self) -> Option<Instant> {
-        (!self.pages.is_empty() && self.available()).then(|| Instant::now() + TICK)
+        if self.pages.is_empty() || !self.available() {
+            return None;
+        }
+        let mut changed = false;
+        for page in self.pages.values() {
+            changed |= page.state.activity.swap(false, Ordering::AcqRel);
+        }
+        Some(self.cadence.next(Instant::now(), changed))
     }
 }
 impl Drop for Native {
@@ -541,7 +574,12 @@ impl View for Page {
             _ => return EventResult::Ignored,
         }
         match self.send.try_send(Request::Input(self.id, input)) {
-            Ok(()) => EventResult::Consumed,
+            Ok(()) => {
+                if !self.state.activity.swap(true, Ordering::AcqRel) {
+                    c.request_redraw();
+                }
+                EventResult::Consumed
+            }
             Err(_) => EventResult::Ignored,
         }
     }
@@ -761,10 +799,15 @@ unsafe fn copy_frame(frame: &Frame) -> Result<ImageData, String> {
         return Err("WebKit returned an invalid frame.".into());
     }
     let bytes = unsafe { std::slice::from_raw_parts(frame.pixels, storage) };
-    let mut pixels = Vec::with_capacity(total);
-    for line in bytes.chunks_exact(frame.stride) {
-        pixels.extend_from_slice(&line[..row]);
-    }
+    let pixels = if row == frame.stride {
+        bytes.to_vec()
+    } else {
+        let mut pixels = Vec::with_capacity(total);
+        for line in bytes.chunks_exact(frame.stride) {
+            pixels.extend_from_slice(&line[..row]);
+        }
+        pixels
+    };
     ImageData::from_premultiplied_rgba8(frame.width, frame.height, pixels)
         .map_err(|e| e.to_string())
 }
@@ -998,6 +1041,7 @@ unsafe fn worker(
                             if let Ok(mut target) = p.state.image.lock() {
                                 *target = Some(image);
                                 p.serial = frame.serial;
+                                p.state.activity.store(true, Ordering::Release);
                             }
                         } else {
                             callback.queue.push_back(failure(
@@ -1042,6 +1086,22 @@ unsafe fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_pages_back_off_and_new_activity_extends_fast_frame_polling() {
+        let cadence = PaintCadence::default();
+        let start = Instant::now();
+        assert_eq!(cadence.next(start, false), start + IDLE_POLL);
+        assert_eq!(cadence.next(start, true), start + TICK);
+        let frame = start + ACTIVE_WINDOW - TICK;
+        assert_eq!(cadence.next(frame, true), frame + TICK);
+        let next = start + ACTIVE_WINDOW;
+        assert_eq!(cadence.next(next, false), next + TICK);
+        let idle = frame + ACTIVE_WINDOW;
+        assert_eq!(cadence.next(idle, false), idle + IDLE_POLL);
+        assert_eq!(cadence.next(idle, true), idle + TICK);
+    }
+
     #[cfg(feature = "engine-probe")]
     #[test]
     fn probe_requires_a_process_exit_event_instead_of_a_snapshot_error() {
