@@ -15,6 +15,22 @@ use std::{
 const MAX_LIVE: usize = 64;
 const MAX_IDENTIFIERS: usize = 1024;
 const IPC_FD: i32 = 3;
+
+// The runtime can reject a spawn with EAGAIN while another thread is
+// publishing its state. Retry only the uncommitted spawn on this worker.
+// A successful child must be inserted into the registry exactly once.
+fn spawn_helper<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay in [10, 30, 90] {
+        match spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    spawn()
+}
+
 trait Process {
     fn id(&self) -> u32;
     fn exited(&mut self) -> io::Result<bool>;
@@ -255,7 +271,8 @@ impl Helpers {
             );
         command.inherit_fd(socket.as_fd(), IPC_FD)?;
         self.diagnostics.observe(20 + request.kind);
-        let pid = self.registry.insert(command.spawn()?)?;
+        let child = spawn_helper(|| command.spawn())?;
+        let pid = self.registry.insert(child)?;
         self.diagnostics.observe(30 + request.kind);
         if request.kind == 1 {
             self.diagnostics.web.fetch_add(1, Ordering::AcqRel);
@@ -317,6 +334,34 @@ pub(super) unsafe extern "C" fn terminate(user: *mut c_void, pid: i32) -> u32 {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn transient_spawn_contention_retries_only_until_success() {
+        let mut attempts = 0;
+        let child = spawn_helper(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+                2 => Ok(42),
+                _ => panic!("spawned another child after success"),
+            }
+        });
+        assert_eq!(child.unwrap(), 42);
+    }
+
+    #[test]
+    fn persistent_spawn_errors_are_bounded_and_denials_are_final() {
+        for (code, expected) in [(libc::EAGAIN, 4), (libc::EACCES, 1)] {
+            let mut attempts = 0;
+            let result = spawn_helper(|| {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(attempts, expected);
+        }
+    }
+
     struct Fake {
         pid: u32,
         done: bool,

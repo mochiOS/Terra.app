@@ -4,6 +4,7 @@ use super::abi::*;
 use super::{Command, Engine, Event, Features, NavigationId, Security, TabId};
 use appcore::prelude::*;
 use appcore::viewkit::{
+    dispatch::{UiNotifier, UiSubscription},
     event::{EventContext, EventResult, ViewEvent},
     platform::PointerButton,
     view::{Constraints, MeasureContext, PaintContext},
@@ -25,25 +26,14 @@ use std::{
 mod files;
 
 const TICK: Duration = Duration::from_millis(16);
-// ViewKit polls by repainting the window. Keep dispatch on its own clock,
-// but avoid repainting the same page at 60 Hz while helpers are starting.
-const IDLE_POLL: Duration = Duration::from_millis(100);
-const ACTIVE_WINDOW: Duration = Duration::from_millis(250);
-
-#[derive(Default)]
-struct PaintCadence {
-    active_until: Cell<Option<Instant>>,
-}
-impl PaintCadence {
-    fn next(&self, now: Instant, changed: bool) -> Instant {
-        if changed {
-            self.active_until.set(Some(now + ACTIVE_WINDOW));
-        }
-        if self.active_until.get().is_some_and(|until| now < until) {
-            now + TICK
-        } else {
-            now + IDLE_POLL
-        }
+// ViewKit drains notifications on the UI thread and requests a redraw.
+// Retain a slow watchdog for a lost platform wake, or the original cadence
+// if the UI notification registry was already full when we started.
+fn poll_interval(updates: Option<&UiSubscription>) -> Duration {
+    if updates.is_some() {
+        Duration::from_secs(1)
+    } else {
+        TICK
     }
 }
 
@@ -61,7 +51,6 @@ struct PageState {
     image: Mutex<Option<ImageData>>,
     input: Mutex<InputContext>,
     input_busy: AtomicBool,
-    activity: AtomicBool,
 }
 #[derive(Clone)]
 struct InputData {
@@ -115,7 +104,7 @@ pub(super) struct Native {
     send: SyncSender<Request>,
     events: Receiver<Event>,
     pages: BTreeMap<TabId, Rc<Page>>,
-    cadence: PaintCadence,
+    updates: Option<UiSubscription>,
     alive: Arc<AtomicBool>,
     zoom: bool,
     transfers: bool,
@@ -135,6 +124,10 @@ impl Native {
         }
         let (send, requests) = mpsc::sync_channel(256);
         let (output, events) = mpsc::sync_channel(256);
+        // The queue and retained frames already hold the data. ViewKit
+        // invalidates the window after draining this coalesced notification.
+        let updates = UiSubscription::new(|| {}).ok();
+        let notifier = updates.as_ref().map(UiSubscription::notifier);
         let alive = Arc::new(AtomicBool::new(true));
         let running = alive.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -154,16 +147,20 @@ impl Native {
                         output,
                         stopped,
                         observations,
+                        notifier.as_ref(),
                     );
                 }
                 running.store(false, Ordering::Release);
+                if let Some(ui) = notifier {
+                    ui.notify();
+                }
             })
             .map_err(|e| format!("Could not start WebKit: {e}"))?;
         Ok(Self {
             send,
             events,
             pages: BTreeMap::new(),
-            cadence: PaintCadence::default(),
+            updates,
             alive,
             zoom: api.features & 2 != 0,
             ime: api.features & 4 != 0,
@@ -238,7 +235,6 @@ impl Engine for Native {
                 if let Some((id, nav)) = generation {
                     if let Some(p) = self.pages.get(&id) {
                         p.state.navigation.store(nav, Ordering::Release);
-                        p.state.activity.store(true, Ordering::Release);
                     }
                 }
                 Ok(())
@@ -332,11 +328,7 @@ impl Engine for Native {
         if self.pages.is_empty() || !self.available() {
             return None;
         }
-        let mut changed = false;
-        for page in self.pages.values() {
-            changed |= page.state.activity.swap(false, Ordering::AcqRel);
-        }
-        Some(self.cadence.next(Instant::now(), changed))
+        Some(Instant::now() + poll_interval(self.updates.as_ref()))
     }
 }
 impl Drop for Native {
@@ -574,12 +566,7 @@ impl View for Page {
             _ => return EventResult::Ignored,
         }
         match self.send.try_send(Request::Input(self.id, input)) {
-            Ok(()) => {
-                if !self.state.activity.swap(true, Ordering::AcqRel) {
-                    c.request_redraw();
-                }
-                EventResult::Consumed
-            }
+            Ok(()) => EventResult::Consumed,
             Err(_) => EventResult::Ignored,
         }
     }
@@ -817,6 +804,7 @@ unsafe fn worker(
     output: SyncSender<Event>,
     stop: Arc<AtomicBool>,
     diagnostics: Arc<super::processes::Diagnostics>,
+    notifier: Option<&UiNotifier>,
 ) {
     let mut callback = Box::new(Callback {
         queue: VecDeque::new(),
@@ -972,6 +960,7 @@ unsafe fn worker(
                 }
             }
         }
+        let mut sent_events = false;
         while let Some(mut event) = callback.queue.pop_front() {
             if let Event::DownloadReady { id } = event {
                 let result = downloads.remove(&id).ok_or_else(|| "The download destination is no longer available.".to_owned())
@@ -983,7 +972,7 @@ unsafe fn worker(
                 if let Some(control) = api.download_control { unsafe { control(context, id, 2) }; }
             }
             match output.try_send(event) {
-                Ok(()) => {}
+                Ok(()) => sent_events = true,
                 Err(mpsc::TrySendError::Full(e)) => {
                     callback.queue.push_front(e);
                     break;
@@ -993,6 +982,10 @@ unsafe fn worker(
                     break;
                 }
             }
+        }
+        // Dispatch may synchronously start a helper. Show pending changes first.
+        if let Some(ui) = notifier.filter(|_| sent_events) {
+            ui.notify();
         }
         if !context.is_null() && callback.queue.len() < 256 {
             for (&id, p) in pages.iter_mut() {
@@ -1032,6 +1025,7 @@ unsafe fn worker(
                 }
                 shutdown = true;
             }
+            let mut new_frame = false;
             for (&id, p) in pages.iter_mut() {
                 let mut frame: Frame = unsafe { std::mem::zeroed() };
                 frame.size = size_of::<Frame>() as u32;
@@ -1041,7 +1035,7 @@ unsafe fn worker(
                             if let Ok(mut target) = p.state.image.lock() {
                                 *target = Some(image);
                                 p.serial = frame.serial;
-                                p.state.activity.store(true, Ordering::Release);
+                                new_frame = true;
                             }
                         } else {
                             callback.queue.push_back(failure(
@@ -1055,11 +1049,18 @@ unsafe fn worker(
                     unsafe { api.release.unwrap()(context, frame.reference) };
                 }
             }
+            // Never issue a wake while holding an image mutex or a frame lease.
+            if let Some(ui) = notifier.filter(|_| new_frame) {
+                ui.notify();
+            }
         }
         thread::sleep(TICK);
     }
     for event in callback.queue.drain(..) {
         let _ = output.try_send(event);
+    }
+    if let Some(ui) = notifier {
+        ui.notify();
     }
     for p in pages.values() {
         unsafe { api.view_destroy.unwrap()(p.raw) };
@@ -1088,18 +1089,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_pages_back_off_and_new_activity_extends_fast_frame_polling() {
-        let cadence = PaintCadence::default();
-        let start = Instant::now();
-        assert_eq!(cadence.next(start, false), start + IDLE_POLL);
-        assert_eq!(cadence.next(start, true), start + TICK);
-        let frame = start + ACTIVE_WINDOW - TICK;
-        assert_eq!(cadence.next(frame, true), frame + TICK);
-        let next = start + ACTIVE_WINDOW;
-        assert_eq!(cadence.next(next, false), next + TICK);
-        let idle = frame + ACTIVE_WINDOW;
-        assert_eq!(cadence.next(idle, false), idle + IDLE_POLL);
-        assert_eq!(cadence.next(idle, true), idle + TICK);
+    fn notifications_replace_fast_polling_only_while_registered() {
+        let updates = UiSubscription::new(|| {}).unwrap();
+        assert_eq!(poll_interval(Some(&updates)), Duration::from_secs(1));
+        let notifier = updates.notifier();
+        assert!(notifier.notify());
+        drop(updates);
+        assert!(!notifier.notify());
+        assert_eq!(poll_interval(None), TICK);
     }
 
     #[cfg(feature = "engine-probe")]
