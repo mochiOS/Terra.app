@@ -84,6 +84,29 @@ class NativePackageIdentity(unittest.TestCase):
             self.assertTrue(report['engine_adapter_linked']);self.assertFalse(report['runtime_tested'])
             self.assertFalse(report['engine_adapter_connected'])
 
+    def test_split_entry_delegates_only_its_signed_host(self):
+        from unittest.mock import patch
+        identity = module.engine_dependency(module.ROOT/'resources/webkit-dependency.toml')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ui, host = root/'ui', root/'host'
+            write_elf(ui)
+            write_elf(host)
+            with patch.object(module, 'has_engine_dependency', side_effect=lambda file: file == host):
+                product = module.stage(ui, root, engine_linked=True, dependency=identity, companion=host)
+                data = module.tomllib.loads((product/'manifest.toml').read_text())
+                entry, worker = data['binary']
+                self.assertEqual(entry['executable_exports'], ['terra-engine'])
+                self.assertNotIn('executable_dependencies', entry)
+                self.assertEqual(data['executable_export'], [dict(name='terra-engine', binary=worker['path'])])
+                self.assertEqual(worker['executable_dependencies'], ['webkit-web-process', 'webkit-network-process'])
+                self.assertNotIn('fs.read.user', worker['requires'])
+                self.assertNotIn('window.create', worker['requires'])
+                self.assertEqual(data['file'][2]['id'], worker['file'])
+                self.assertEqual(data['file'][2]['path'], '$/engine.elf')
+                with self.assertRaises(ValueError):
+                    module.stage(host, root, engine_linked=True, dependency=identity, companion=ui)
+
 class SystemEngineIdentity(unittest.TestCase):
     def test_default_dependency_uses_the_existing_system_image_identity(self):
         identity=module.engine_dependency(module.ROOT/'resources/webkit-dependency.toml')

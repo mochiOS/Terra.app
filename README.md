@@ -72,11 +72,19 @@ network or privileged storage right is added.
 ## Engine adapter contract
 
 The browser-specific boundary is `src/engine.rs`, inside Terra, not AppCore.
-`engine::connect()` selects the native client only in a mochiOS build with
-`webkit-engine`. `src/engine/native.rs` owns the worker, navigation IDs and ViewKit
-page adapter; `abi.rs` mirrors the reviewed C layout. All engine calls occur on
-one worker thread. Painting reads retained immutable frames and records the next
-viewport size; it never dispatches WebKit or waits for rendering.
+The mochiOS product builds `entry.elf` with `engine-client` and a signed
+`engine.elf` companion with `webkit-engine`. After ViewKit presents the first
+window, the UI worker launches the companion through the package's
+`terra-engine` export. The UI accepts input while WebKit starts. The companion
+can prepare a new view before the first navigation if the adapter advertises
+feature bit 32. A queued navigation takes priority.
+
+`src/engine/native/transport.rs` sends bounded control messages over a private
+socket pair and returns premultiplied RGBA frames. Only one exchange can be
+in flight. The UI paints the latest immutable frame without waiting for IPC.
+The companion owns the WebKit worker and both WPE children. The current
+transport supports navigation, zoom and basic input. File transfers and IME
+composition need separate protocols and are disabled in this configuration.
 
 The adapter supports navigation, history commands, zoom, pointer/scroll,
 committed text, native mochiOS IME composition and brokered file workflows.
@@ -118,8 +126,9 @@ sent through the host-only Load HTML command with an opaque origin; no arbitrary
 `file:` URL or filesystem privilege is introduced. It contains a text input, a
 JavaScript button and a scrolling document for testing in Terra itself.
 
-The engine is startup-linked, not dlopened after startup: WPE/Epoxy dependencies
-use initial-exec TLS and require the normal authenticated initial ELF graph.
+The companion links WebKit at startup. WPE/Epoxy dependencies use initial-exec
+TLS and require the normal authenticated initial ELF graph. The UI executable
+has no WebKit load dependency.
 
 1. `Create`, `Activate`, `Close` manage retained page sessions. Closed tab IDs
    must never be reused. Dispose all sessions when the adapter drops.
@@ -196,8 +205,9 @@ A published, signed release and working OS network are needed for a real downloa
 
 WebKit source acquisition and builds are owned by [mochiOS/libs](https://github.com/mochiOS/libs).
 See [vendor/README.md](vendor/README.md). Terra does not invoke the OS build
-system or fetch an engine source tree. The native adapter is implemented, but the independently installed engine package,
-System image integration and mochiOS runtime validation are still required.
+system or fetch an engine source tree. The native product requires the independent
+engine package in the System image. Verify the full launch and rendering path on
+mochiOS after changing either component.
 
 A native engine build uses an independently installed prefix and shared SDK:
 
@@ -210,10 +220,10 @@ python3 tools/build.py build --sdk /path/to/rust-sdk/share/app-build.json \
 The identity file contains the five existing `library_dependency` fields:
 `package`, `developer`, `subject_key_id`, `provenance`, `abi`. Use the actual
 installed engine package identity; no example signing identity is assumed.
-The build replaces static final-link flags with the shared SDK driver, while
-preserving source path remapping. Packaging inspects the real ELF DT_NEEDED:
-a shell cannot be labeled engine-connected, and an engine-linked binary cannot
-be packaged as a shell to omit its library authorization. Engine assets are
+The build uses the ordinary SDK for the UI and the shared SDK driver for the
+companion. Both preserve source path remapping. Packaging checks each ELF's
+DT_NEEDED entries. It rejects a WebKit dependency in the UI executable and
+requires one in the companion. Shell packages omit the dependency. Engine assets are
 never copied into Terra. These build options still require native link/runtime
 validation before release. No release or signing operation is performed by build.
 
@@ -221,8 +231,10 @@ The engine-linked package also declares `webkit-web-process` and
 `webkit-network-process` executable dependencies against that same reviewed
 publisher/key/provenance/ABI. Their exports are `web-process` and
 `network-process`. Process creation uses AppCore signed executable references;
-there is no `PATH` fallback. The engine worker delegates the socket as FD 3,
-retains native Child handles, reaps exits, and stops owned helpers at shutdown.
+there is no `PATH` fallback. The UI passes the private connection to the host
+as FD 3. The host moves it to a close-on-exec descriptor before launching WPE
+children with their own sockets. Each parent retains its child handles and
+reaps or stops the processes it owns.
 The public engine is `/system/libraries/libwebkit.so.1`; private engine DSOs and helpers use `/system/libraries/webkit/`. Shell builds retain
 their original capability requirements. The engine-linked parent's capability
 ceiling includes network/tmp/time/random needed by its declared helper subsets;

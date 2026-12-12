@@ -74,7 +74,7 @@ def has_engine_dependency(binary):
     return bool(re.search(r'\(NEEDED\).*\[libwebkit\.so\.1\]', dynamic))
 
 
-def build(sdk_file, output, shared_sdk=None, webkit_prefix=None, *, engine_probe=False):
+def build(sdk_file, output, shared_sdk=None, webkit_prefix=None, *, engine_probe=False, client=False):
     """Compile against SDK metadata, without invoking the OS build system."""
     if engine_probe and webkit_prefix is None:
         raise ValueError('The native integration probe requires WebKit')
@@ -106,24 +106,31 @@ def build(sdk_file, output, shared_sdk=None, webkit_prefix=None, *, engine_probe
     args = [sdk['cargo'], 'build', '--offline', '-Z', 'build-std=std,panic_abort,compiler_builtins', '-Z', 'json-target-spec']
     for config in sdk['cargo_config']:
         args += ['--config', config]
-    args += ['--release', '--target', sdk['target'], '--target-dir', sdk['target_dir'], '--manifest-path', staging / 'Cargo.toml', '--bin', 'terra']
+    target = 'terra-engine' if webkit_prefix and not engine_probe else 'terra'
+    args += ['--release', '--target', sdk['target'], '--target-dir', sdk['target_dir'], '--manifest-path', staging / 'Cargo.toml', '--bin', target]
+    if client:
+        args += ['--features', 'engine-client']
     if webkit_prefix:
         args += ['--features', 'webkit-engine']
     if engine_probe:
         args += ['--features', 'engine-probe']
     run(args, env=env, cwd=staging)
-    binary = pathlib.Path(sdk['target_dir']) / pathlib.Path(sdk['target']).stem / 'release/terra'
+    binary = pathlib.Path(sdk['target_dir']) / pathlib.Path(sdk['target']).stem / 'release' / target
     elf(binary)
     return binary
 
 
-def stage(binary, output, engine=None, *, engine_linked=False, dependency=None, font_licenses=None):
+def stage(binary, output, engine=None, *, engine_linked=False, dependency=None, font_licenses=None, companion=None):
     """Produce real bundle/payload files and a digest-bound install manifest."""
     elf(binary)
     if engine is not None:
         raise ValueError('WebKit is an independent mochiOS/libs package; --engine-prefix bundling is no longer supported. Use --shell-only until the native engine adapter is connected.')
     linked = has_engine_dependency(binary)
-    if linked != engine_linked:
+    if companion is not None:
+        elf(companion)
+        if not engine_linked or linked or not has_engine_dependency(companion):
+            raise ValueError('Only the signed Terra companion may link WebKit in split mode')
+    elif linked != engine_linked:
         raise ValueError('ELF engine dependency does not match the requested shell/engine build mode')
     if engine_linked and dependency is None:
         raise ValueError('A reviewed native engine package identity is required')
@@ -138,6 +145,10 @@ def stage(binary, output, engine=None, *, engine_linked=False, dependency=None, 
     (bundle / 'entry.elf').chmod(0o755)
     (bundle / 'appicon.png').chmod(0o644)
     inputs = [('$/entry.elf', bundle / 'entry.elf', '0755'), ('$/appicon.png', bundle / 'appicon.png', '0644')]
+    if companion is not None:
+        shutil.copy2(companion, bundle / 'engine.elf')
+        (bundle / 'engine.elf').chmod(0o755)
+        inputs.append(('$/engine.elf', bundle / 'engine.elf', '0755'))
     if font_licenses is not None:
         if not font_licenses.is_dir():
             raise ValueError('Font license directory is missing')
@@ -167,7 +178,16 @@ def stage(binary, output, engine=None, *, engine_linked=False, dependency=None, 
                 requirements.append(capability)
     text += '\n[[binary]]\npath = "/applications/Terra.app/entry.elf"\nfile = "f0"\nkind = "application"\nrequires = ' + json.dumps(requirements) + '\n'
     if engine_linked:
+        if companion is not None:
+            text += 'executable_exports = ["terra-engine"]\n'
+            # Only the companion needs the two external executable aliases.
+            host = ['ipc.client', 'ipc.server', 'process.spawn', 'system.random.read',
+                    'system.time.read', 'fs.read.tmp', 'fs.write.tmp', 'net.connect']
+            text += '\n[[binary]]\npath = "/applications/Terra.app/engine.elf"\nfile = "f2"\nkind = "application"\n'
+            text += 'requires = ' + json.dumps(host) + '\n'
         text += 'executable_dependencies = [\"webkit-web-process\", \"webkit-network-process\"]\n'
+        if companion is not None:
+            text += '\n[[executable_export]]\nname = "terra-engine"\nbinary = "/applications/Terra.app/engine.elf"\n'
         for alias, export in [('webkit-web-process', 'web-process'), ('webkit-network-process', 'network-process')]:
             text += '\n[[executable_dependency]]\nalias = ' + json.dumps(alias) + '\nexport = ' + json.dumps(export) + '\n'
             for key in ['package', 'developer', 'subject_key_id', 'provenance', 'abi']:
@@ -180,7 +200,7 @@ def stage(binary, output, engine=None, *, engine_linked=False, dependency=None, 
     # Keep a named application artifact as well as the standard MPKG payload.
     shutil.copytree(bundle, temporary / 'Terra.app')
     (temporary / 'Terra.app/manifest.toml').write_text(text)
-    report = dict(format=1, shell_only=not engine_linked, engine_adapter_connected=False, engine_adapter_linked=engine_linked, runtime_tested=False,
+    report = dict(format=1, separate_engine=companion is not None, shell_only=not engine_linked, engine_adapter_connected=False, engine_adapter_linked=engine_linked, runtime_tested=False,
                   files=[dict(path=target, sha256=hashlib.sha256(path.read_bytes()).hexdigest(), size=path.stat().st_size) for target, path, _ in inputs])
     (temporary / 'artifacts.json').write_text(json.dumps(report, indent=2) + '\n')
     if destination.exists():
@@ -237,7 +257,11 @@ def main():
         shutil.copy2(binary, destination / 'entry.elf')
         print(destination / 'entry.elf')
         return
-    product = stage(binary, args.output, args.engine_prefix.resolve() if args.engine_prefix else None, engine_linked=bool(args.webkit_prefix), dependency=engine_dependency(args.engine_dependency) if args.engine_dependency else None, font_licenses=args.font_licenses)
+    companion = None
+    if args.webkit_prefix and not args.binary:
+        companion = binary
+        binary = build(args.sdk.resolve(), args.output, client=True)
+    product = stage(binary, args.output, args.engine_prefix.resolve() if args.engine_prefix else None, engine_linked=bool(args.webkit_prefix), dependency=engine_dependency(args.engine_dependency) if args.engine_dependency else None, font_licenses=args.font_licenses, companion=companion)
     if args.command == 'package':
         package(product, args.output, args.mpack.resolve(), args.msign.resolve() if args.msign else None, args.identity)
     print(product)

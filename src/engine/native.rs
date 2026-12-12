@@ -24,6 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 mod files;
+mod transport;
+
+pub(super) fn serve(api: Api) -> Result<(), String> {
+    transport::serve(api)
+}
 
 const PREPARE_FEATURE: u64 = 32;
 const PREPARE_COMMAND: u32 = 8;
@@ -54,7 +59,7 @@ struct PageState {
     input: Mutex<InputContext>,
     input_busy: AtomicBool,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct InputData {
     kind: u32,
     flags: u32,
@@ -125,6 +130,12 @@ impl Native {
         if !api.compatible() || api.features & 8 == 0 {
             return Err("The installed WebKit library has an incompatible ABI.".into());
         }
+        Self::with_backend(Some(api))
+    }
+    pub(super) fn connect_remote() -> Result<Self, String> {
+        Self::with_backend(None)
+    }
+    fn with_backend(api: Option<Api>) -> Result<Self, String> {
         let (present, first_frame) = mpsc::sync_channel(1);
         let (send, requests) = mpsc::sync_channel(256);
         let (output, events) = mpsc::sync_channel(256);
@@ -149,17 +160,15 @@ impl Native {
                 if stopped.load(Ordering::Acquire) {
                     return;
                 }
-                // SAFETY: table is validated and remains startup-linked for process lifetime.
-                unsafe {
-                    worker(
-                        &api,
-                        active,
-                        requests,
-                        output,
-                        stopped,
-                        observations,
-                        notifier.as_ref(),
-                    );
+                if let Some(api) = api {
+                    // SAFETY: startup-linked functions stay valid throughout this worker.
+                    unsafe {
+                        worker(&api, active, requests, output, stopped, observations, notifier.as_ref());
+                    }
+                } else if let Err(error) = transport::connect(active, requests, &output, &stopped, notifier.as_ref()) {
+                    let _ = output.try_send(Event::FileOperationFailed {
+                        message: format!("WebKit process: {error}"),
+                    });
                 }
                 running.store(false, Ordering::Release);
                 if let Some(ui) = notifier {
@@ -174,9 +183,9 @@ impl Native {
             pages: BTreeMap::new(),
             updates,
             alive,
-            zoom: api.features & 2 != 0,
-            ime: api.features & 4 != 0,
-            transfers: api.features & 16 != 0 && api.file_choose.is_some() && api.download_control.is_some() && api.download_read.is_some(),
+            zoom: api.is_none_or(|api| api.features & 2 != 0),
+            ime: api.is_some_and(|api| api.features & 4 != 0),
+            transfers: api.is_some_and(|api| api.features & 16 != 0 && api.file_choose.is_some() && api.download_control.is_some() && api.download_read.is_some()),
             prompts: Rc::new(files::Prompts::default()),
             downloads: BTreeMap::new(),
             stop,

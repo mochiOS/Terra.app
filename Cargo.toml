@@ -10,6 +10,8 @@ publish = false
 default = []
 # Requires a separately installed native engine and its reviewed startup graph.
 webkit-engine = []
+# Native browser UI. The signed companion is the only WebKit-linked binary.
+engine-client = []
 # Opt-in native integration fixture; never enabled in the distributed app.
 engine-probe = ["webkit-engine"]
 
@@ -23,6 +25,11 @@ libc = "0.2"
 [[bin]]
 name = "terra"
 path = "src/main.rs"
+
+[[bin]]
+name = "terra-engine"
+path = "src/engine_host.rs"
+required-features = ["webkit-engine"]
 
 [profile.dev]
 panic = "abort"

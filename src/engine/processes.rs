@@ -19,7 +19,7 @@ const IPC_FD: i32 = 3;
 // The runtime can reject a spawn with EAGAIN while another thread is
 // publishing its state. Retry only the uncommitted spawn on this worker.
 // A successful child must be inserted into the registry exactly once.
-fn spawn_helper<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(super) fn spawn_helper<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay in [10, 30, 90] {
         match spawn() {
             Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {

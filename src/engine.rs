@@ -9,6 +9,7 @@ pub(crate) type NavigationId = u64;
 
 /// Requests the adapter translates into its engine's native operations.
 #[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Command {
     Create(TabId),
     Activate(TabId),
@@ -72,6 +73,7 @@ pub(crate) enum Command {
 
 /// Transport state reported by the engine, never inferred from an HTTPS URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Security {
     /// No current, engine-validated transport information.
     Unknown,
@@ -85,6 +87,7 @@ pub(crate) enum Security {
 /// commits. Commits include the final redirected URL.
 /// Report engine history availability rather than reconstructing it in the UI.
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Event {
     /// Requests a new tab from a committed document. Unsolicited popups are
     /// blocked by the shell; adapters must attest an actual user gesture.
@@ -235,17 +238,22 @@ impl Engine for Unavailable {
     }
 }
 
-#[cfg(any(test, all(target_os = "mochios", feature = "webkit-engine")))]
+#[cfg(any(test, all(target_os = "mochios", any(feature = "webkit-engine", feature = "engine-client"))))]
 mod abi;
-#[cfg(any(test, all(target_os = "mochios", feature = "webkit-engine")))]
+#[cfg(any(test, all(target_os = "mochios", any(feature = "webkit-engine", feature = "engine-client"))))]
 mod native;
-#[cfg(any(test, all(target_os = "mochios", feature = "webkit-engine")))]
+#[cfg(any(test, all(target_os = "mochios", any(feature = "webkit-engine", feature = "engine-client"))))]
 mod processes;
 
 /// Selects the startup-linked native engine; host previews remain shell-only.
 /// Initial-exec TLS dependencies must be in the authenticated startup ELF graph,
 /// so this deliberately does not dlopen WebKit after process startup.
 pub(crate) fn connect() -> Box<dyn Engine> {
+    #[cfg(all(target_os = "mochios", feature = "engine-client", not(feature = "webkit-engine")))]
+    match native::Native::connect_remote() {
+        Ok(engine) => return Box::new(engine),
+        Err(error) => eprintln!("Terra: {error}"),
+    }
     #[cfg(all(target_os = "mochios", feature = "webkit-engine"))]
     {
         match linked_api().and_then(native::Native::start) {
@@ -270,6 +278,11 @@ fn linked_api() -> Result<abi::Api, String> {
     // The library may only provide the original v1 prefix.
     unsafe { abi::Api::copy_from_library(table) }
         .ok_or_else(|| "WebKit returned an incomplete ABI table".to_owned())
+}
+
+#[cfg(all(target_os = "mochios", feature = "webkit-engine"))]
+pub(crate) fn run_host() -> Result<(), String> {
+    native::serve(linked_api()?)
 }
 
 #[cfg(all(target_os = "mochios", feature = "engine-probe"))]
