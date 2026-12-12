@@ -572,6 +572,11 @@ pub(crate) struct BrowserView {
     core: Rc<Core>,
 }
 impl BrowserView {
+    pub(crate) fn first_frame_presented(&self) {
+        let tab = self.core.browser.borrow().tab().id;
+        self.core.engine.borrow_mut().first_frame_presented(tab);
+    }
+
     /// Creates the retained browser UI with an explicitly supplied engine adapter.
     pub fn new(engine: Box<dyn Engine>) -> Self {
         Self::with_language(engine, Language::current())

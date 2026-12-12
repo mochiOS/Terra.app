@@ -25,6 +25,8 @@ use std::{
 };
 mod files;
 
+const PREPARE_FEATURE: u64 = 32;
+const PREPARE_COMMAND: u32 = 8;
 const TICK: Duration = Duration::from_millis(16);
 // ViewKit drains notifications on the UI thread and requests a redraw.
 // Retain a slow watchdog for a lost platform wake, or the original cadence
@@ -101,6 +103,7 @@ struct Page {
     ime_document: Cell<u64>,
 }
 pub(super) struct Native {
+    first_frame: Option<SyncSender<TabId>>,
     send: SyncSender<Request>,
     events: Receiver<Event>,
     pages: BTreeMap<TabId, Rc<Page>>,
@@ -122,6 +125,7 @@ impl Native {
         if !api.compatible() || api.features & 8 == 0 {
             return Err("The installed WebKit library has an incompatible ABI.".into());
         }
+        let (present, first_frame) = mpsc::sync_channel(1);
         let (send, requests) = mpsc::sync_channel(256);
         let (output, events) = mpsc::sync_channel(256);
         // The queue and retained frames already hold the data. ViewKit
@@ -139,10 +143,17 @@ impl Native {
         let worker = thread::Builder::new()
             .name("Terra WebKit".into())
             .spawn(move || {
+                // UI setup can queue requests before the first present. Keep
+                // their order, including restored tabs and their navigations.
+                let Ok(active) = first_frame.recv() else { return };
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 // SAFETY: table is validated and remains startup-linked for process lifetime.
                 unsafe {
                     worker(
                         &api,
+                        active,
                         requests,
                         output,
                         stopped,
@@ -157,6 +168,7 @@ impl Native {
             })
             .map_err(|e| format!("Could not start WebKit: {e}"))?;
         Ok(Self {
+            first_frame: Some(present),
             send,
             events,
             pages: BTreeMap::new(),
@@ -179,6 +191,11 @@ impl Native {
     }
 }
 impl Engine for Native {
+    fn first_frame_presented(&mut self, active: TabId) {
+        if let Some(start) = self.first_frame.take() {
+            let _ = start.try_send(active);
+        }
+    }
     fn available(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
@@ -334,6 +351,8 @@ impl Engine for Native {
 impl Drop for Native {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Closing the window before first present must wake the parked worker.
+        drop(self.first_frame.take());
         if let Some(worker) = self.worker.take() {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !worker.is_finished() && Instant::now() < deadline {
@@ -800,6 +819,7 @@ unsafe fn copy_frame(frame: &Frame) -> Result<ImageData, String> {
 }
 unsafe fn worker(
     api: &Api,
+    active: TabId,
     requests: Receiver<Request>,
     output: SyncSender<Event>,
     stop: Arc<AtomicBool>,
@@ -833,6 +853,7 @@ unsafe fn worker(
     let mut pages = BTreeMap::<TabId, WorkerPage>::new();
     let mut downloads = BTreeMap::<u64, appcore::DocumentFile>::new();
     let mut shutdown = false;
+    let mut prepare = (api.features & PREPARE_FEATURE != 0).then_some(active);
     while !shutdown && !stop.load(Ordering::Acquire) {
         for _ in 0..64 {
             match requests.try_recv() {
@@ -957,6 +978,23 @@ unsafe fn worker(
                         };
                         unsafe { api.input.unwrap()(p.raw, &input) };
                     }
+                }
+            }
+        }
+        // Drain the initial batch first. A restored page or immediate user
+        // navigation already starts the helpers and has priority over the hint.
+        if !shutdown {
+            if let Some(page) = prepare.take().and_then(|id| pages.get(&id)) {
+                if page.navigation == 0 {
+                    let hint = Operation {
+                        size: size_of::<Operation>() as u32,
+                        kind: PREPARE_COMMAND,
+                        navigation: 0,
+                        text: Bytes::new(""),
+                        value: 0.,
+                    };
+                    // Optional. Rejecting this hint must leave navigation usable.
+                    unsafe { api.command.unwrap()(page.raw, &hint) };
                 }
             }
         }
@@ -1199,6 +1237,7 @@ mod worker_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PREPARED: AtomicUsize = AtomicUsize::new(0);
     static LEASES: AtomicUsize = AtomicUsize::new(0);
     static RELEASED: AtomicUsize = AtomicUsize::new(0);
     struct Context {
@@ -1252,6 +1291,12 @@ mod worker_tests {
     unsafe extern "C" fn command(view: *mut c_void, op: *const Operation) -> u32 {
         let view = unsafe { &mut *view.cast::<ViewHandle>() };
         let op = unsafe { &*op };
+        if op.kind == PREPARE_COMMAND {
+            assert_eq!((view.id, op.navigation, op.text.len), (42, 0, 0));
+            assert_eq!(unsafe { &*view.context }.owner, thread::current().id());
+            PREPARED.fetch_add(1, Ordering::SeqCst);
+            return 2; // An unsupported hint never causes a navigation failure.
+        }
         view.navigation = op.navigation;
         let ctx = unsafe { &*view.context };
         assert_eq!(ctx.owner, thread::current().id());
@@ -1323,7 +1368,30 @@ mod worker_tests {
     };
     #[test]
     fn worker_preserves_ids_copies_frames_releases_leases_and_quiesces() {
-        let mut engine = Native::start(API).unwrap();
+        let eligible = Api { features: API.features | PREPARE_FEATURE, ..API };
+        {
+            let mut closed = Native::start(eligible).unwrap();
+            closed.send(Command::Create(42)).unwrap();
+            drop(closed);
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+            assert_eq!(PREPARED.load(Ordering::SeqCst), 0);
+        }
+        {
+            let mut fresh = Native::start(eligible).unwrap();
+            fresh.send(Command::Create(41)).unwrap();
+            fresh.send(Command::Create(42)).unwrap();
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+            fresh.first_frame_presented(42);
+            fresh.first_frame_presented(41);
+            let limit = Instant::now() + Duration::from_secs(3);
+            while PREPARED.load(Ordering::SeqCst) == 0 && Instant::now() < limit {
+                thread::sleep(TICK);
+            }
+            assert_eq!(PREPARED.load(Ordering::SeqCst), 1);
+            assert!(fresh.poll().is_none());
+            assert!(fresh.pages[&42].state.image.lock().unwrap().is_none());
+        }
+        let mut engine = Native::start(eligible).unwrap();
         engine.send(Command::Create(42)).unwrap();
         engine
             .send(Command::Navigate {
@@ -1332,6 +1400,7 @@ mod worker_tests {
                 url: "https://example.test/".into(),
             })
             .unwrap();
+        engine.first_frame_presented(42);
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut committed = false;
         let mut finished = false;
@@ -1356,6 +1425,8 @@ mod worker_tests {
             thread::sleep(TICK);
         }
         assert!(committed && finished);
+        // The real navigation was queued before first present and won.
+        assert_eq!(PREPARED.load(Ordering::SeqCst), 1);
         assert!(engine.pages[&42].state.image.lock().unwrap().is_some());
         assert!(RELEASED.load(Ordering::SeqCst) > 0);
         // Even a retained page and a saturated input queue must not retain the worker.
@@ -1597,6 +1668,7 @@ pub(super) fn run_probe(api: Api) -> Result<(), String> {
             navigation: 1,
             url: "terra:///engine-check".into(),
         })?;
+        engine.first_frame_presented(1);
         let deadline = Instant::now() + Duration::from_secs(1200);
         let mut finished = false;
         let mut next_status = Instant::now();

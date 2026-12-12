@@ -191,6 +191,8 @@ pub(crate) struct Features {
 }
 
 pub(crate) trait Engine {
+    /// The first application frame is on screen. Never block the UI on a helper.
+    fn first_frame_presented(&mut self, _active: TabId) {}
     /// Returns only operations actually implemented by this adapter.
     fn features(&self) -> Features {
         Features::default()

@@ -14,6 +14,9 @@ impl App for TerraApp {
             view: ui::BrowserView::persistent(engine::connect()),
         }
     }
+    fn first_frame_presented(&mut self) {
+        self.view.first_frame_presented();
+    }
     fn window(&self) -> WindowOptions {
         let layout = Theme::current().layout;
         WindowOptions::new("Terra")
