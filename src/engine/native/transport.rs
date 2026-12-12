@@ -195,25 +195,8 @@ fn session(
     let mut navigated = false;
     while !stop.load(Ordering::Acquire) {
         let mut actions = Vec::new();
-        // There is no page to present before the first navigation. Park the
-        // UI-side worker while the engine initializes, without a stream of
-        // empty requests competing with the loader. Any user action wakes it.
-        let mut pending = None;
-        if first.is_none() {
-            let timeout = if navigated {
-                TICK
-            } else {
-                Duration::from_millis(100)
-            };
-            match requests.recv_timeout(timeout) {
-                Ok(request) => pending = Some(request),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(mpsc::RecvTimeoutError::Timeout) if !navigated => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
         for _ in 0..MAX_BATCH {
-            let request = match pending.take().map(Ok).unwrap_or_else(|| requests.try_recv()) {
+            let request = match requests.try_recv() {
                 Ok(request) => request,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -241,6 +224,13 @@ fn session(
                 actions.push(Action::Size(id, size));
                 *last = size;
             }
+        }
+        // No frame can arrive before the first navigation. Keep the socket
+        // quiet while WPE starts, and always drain queued button transitions
+        // together before polling the host for the next frame.
+        if first.is_none() && !navigated && actions.is_empty() {
+            thread::sleep(TICK);
+            continue;
         }
         send(
             &mut socket,
@@ -280,6 +270,7 @@ fn session(
                 ui.notify();
             }
         }
+        thread::sleep(TICK);
     }
     Ok(())
 }
