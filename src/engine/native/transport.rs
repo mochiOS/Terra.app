@@ -69,11 +69,22 @@ fn receive<T: serde::de::DeserializeOwned>(input: &mut impl Read) -> io::Result<
 // noisy frames once their representation would exceed the raw RGBA length.
 fn encode(pixels: &[u8]) -> Option<Vec<u8>> {
     let mut encoded = Vec::new();
-    let mut rest = pixels;
-    while !rest.is_empty() {
-        let first = &rest[..4];
-        let mut count = 1usize;
-        while count < u16::MAX as usize && rest.get(count * 4..count * 4 + 4) == Some(first) {
+    let (mut rest, tail) = pixels.as_chunks::<4>();
+    if !tail.is_empty() {
+        return None;
+    }
+    while let Some(first) = rest.first() {
+        let run = &rest[..rest.len().min(u16::MAX as usize)];
+        let mut count = 1;
+        // Skip solid spans a cache line at a time, then find the exact
+        // pixel boundary. Keep the existing six-byte record format.
+        if run.len() >= 17 && run[1] == *first {
+            let block = [*first; 16];
+            while run.len() - count >= 16 && run[count..count + 16] == block {
+                count += 16;
+            }
+        }
+        while count < run.len() && run[count] == *first {
             count += 1;
         }
         if encoded.len() + 6 >= pixels.len() {
@@ -81,7 +92,7 @@ fn encode(pixels: &[u8]) -> Option<Vec<u8>> {
         }
         encoded.extend_from_slice(&(count as u16).to_le_bytes());
         encoded.extend_from_slice(first);
-        rest = &rest[count * 4..];
+        rest = &rest[count..];
     }
     Some(encoded)
 }
@@ -112,8 +123,12 @@ fn decode(input: &mut impl Read, frame: &Pixels) -> io::Result<ImageData> {
             if run[2..].iter().all(|&b| b == run[2]) {
                 raw.resize(raw.len() + count * 4, run[2]);
             } else {
-                for _ in 0..count {
-                    raw.extend_from_slice(&run[2..]);
+                let start = raw.len();
+                raw.extend_from_slice(&run[2..]);
+                let end = start + count * 4;
+                while raw.len() < end {
+                    let take = (raw.len() - start).min(end - raw.len());
+                    raw.extend_from_within(start..start + take);
                 }
             }
         }
@@ -182,6 +197,12 @@ pub(super) fn connect(
     result
 }
 
+// The round trip may already have taken a whole tick. Keep a small
+// scheduling gap even then, so input transitions can still be batched.
+fn reply_delay(elapsed: Duration) -> Duration {
+    TICK.saturating_sub(elapsed).max(Duration::from_millis(2))
+}
+
 fn session(
     mut socket: File,
     active: TabId,
@@ -232,6 +253,7 @@ fn session(
             thread::sleep(TICK);
             continue;
         }
+        let started = Instant::now();
         send(
             &mut socket,
             &Batch {
@@ -270,7 +292,7 @@ fn session(
                 ui.notify();
             }
         }
-        thread::sleep(TICK);
+        thread::sleep(reply_delay(started.elapsed()));
     }
     Ok(())
 }
@@ -483,6 +505,36 @@ mod tests {
         drop(tx);
         send(&mut host, &empty).unwrap();
         client.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn frame_runs_preserve_color_alpha_and_wire_boundaries() {
+        for count in [1usize, 2, 7, 8, 9, 31, 32, 33, 65534, 65535, 65536, 131071] {
+            let mut raw = [12, 24, 55, 127].repeat(count);
+            raw.extend_from_slice(&[8, 8, 8, 8].repeat(131072 - count));
+            let packet = encode(&raw).unwrap();
+            let frame = Pixels {
+                tab: 3,
+                width: 512,
+                height: 256,
+                bytes: packet.len() as u32,
+                runs: true,
+            };
+            let image = decode(&mut packet.as_slice(), &frame).unwrap();
+            assert_eq!(image.premultiplied_rgba8(), raw);
+            let first = u16::from_le_bytes([packet[0], packet[1]]) as usize;
+            assert_eq!(first, count.min(65535));
+        }
+        let noise: Vec<_> = (0..255).flat_map(|n| [n, n, n, 255]).collect();
+        assert!(encode(&noise).is_none());
+        assert!(encode(&[0, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn transport_accounts_for_time_spent_waiting_on_the_host() {
+        assert_eq!(reply_delay(Duration::ZERO), TICK);
+        assert_eq!(reply_delay(Duration::from_millis(10)), Duration::from_millis(6));
+        assert_eq!(reply_delay(Duration::from_secs(3)), Duration::from_millis(2));
     }
 
     #[test]
