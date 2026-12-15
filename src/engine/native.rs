@@ -732,7 +732,36 @@ fn file_event(kind: u32, tab: TabId, document: NavigationId, payload: &str) -> O
         _ => return None,
     })
 }
+// Only accelerate the dispatches immediately following an accepted load.
+// Count dispatches, not wall time: a synchronous helper launch may block
+// the worker for the whole startup interval. Idle views retain the 16 ms tick.
+#[derive(Default)]
+struct FirstFrame(u8);
+
+impl FirstFrame {
+    fn command(&mut self, kind: u32, status: u32) {
+        match kind {
+            1..=4 | 7 => self.0 = if status == 0 { 32 } else { 0 },
+            5 => self.0 = 0,
+            _ => {}
+        }
+    }
+
+    fn presented(&mut self) {
+        self.0 = 0;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        if self.0 == 0 {
+            return TICK;
+        }
+        self.0 -= 1;
+        Duration::from_millis(2)
+    }
+}
+
 struct WorkerPage {
+    first_frame: FirstFrame,
     raw: *mut c_void,
     state: Arc<PageState>,
     navigation: NavigationId,
@@ -885,6 +914,7 @@ unsafe fn worker(
                         pages.insert(
                             id,
                             WorkerPage {
+                                first_frame: FirstFrame::default(),
                                 raw,
                                 state,
                                 navigation: 0,
@@ -916,6 +946,7 @@ unsafe fn worker(
                             helpers.diagnostics.observe(5);
                             let result = unsafe { api.command.unwrap()(p.raw, &op) };
                             helpers.diagnostics.observe(6);
+                            p.first_frame.command(op.kind, result);
                             result
                         } else {
                             3
@@ -1034,6 +1065,7 @@ unsafe fn worker(
         if let Some(ui) = notifier.filter(|_| sent_events) {
             ui.notify();
         }
+        let mut delay = TICK;
         if !context.is_null() && callback.queue.len() < 256 {
             for (&id, p) in pages.iter_mut() {
                 let size = p.state.size.load(Ordering::Acquire);
@@ -1082,6 +1114,7 @@ unsafe fn worker(
                             if let Ok(mut target) = p.state.image.lock() {
                                 *target = Some(image);
                                 p.serial = frame.serial;
+                                p.first_frame.presented();
                                 new_frame = true;
                             }
                         } else {
@@ -1095,13 +1128,14 @@ unsafe fn worker(
                     }
                     unsafe { api.release.unwrap()(context, frame.reference) };
                 }
+                delay = delay.min(p.first_frame.next_delay());
             }
             // Never issue a wake while holding an image mutex or a frame lease.
             if let Some(ui) = notifier.filter(|_| new_frame) {
                 ui.notify();
             }
         }
-        thread::sleep(TICK);
+        thread::sleep(delay);
     }
     for event in callback.queue.drain(..) {
         let _ = output.try_send(event);
@@ -1134,6 +1168,29 @@ unsafe fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_burst_is_bounded_and_ends_at_the_first_new_frame() {
+        let mut wait = FirstFrame::default();
+        assert_eq!(wait.next_delay(), TICK);
+        wait.command(1, 3);
+        assert_eq!(wait.next_delay(), TICK);
+        for kind in [1, 2, 3, 4, 7] {
+            wait.command(kind, 0);
+            for _ in 0..32 {
+                assert_eq!(wait.next_delay(), Duration::from_millis(2));
+            }
+            assert_eq!(wait.next_delay(), TICK);
+            wait.command(kind, 0);
+            wait.presented();
+            assert_eq!(wait.next_delay(), TICK);
+        }
+        wait.command(7, 0);
+        wait.command(5, 0);
+        assert_eq!(wait.next_delay(), TICK);
+        wait.command(6, 0);
+        assert_eq!(wait.next_delay(), TICK);
+    }
 
     #[test]
     fn notifications_replace_fast_polling_only_while_registered() {
