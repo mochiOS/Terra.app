@@ -47,6 +47,7 @@ enum Action {
     Tabs,
     Downloads,
     Settings,
+    Quit,
     AddBookmark,
     EditBookmark(String),
     SaveBookmark,
@@ -238,6 +239,7 @@ impl Core {
                     connected && !b.tab().draft.is_empty(),
                 )
             },
+            (self.language.text("Quit Terra", "Terra を終了"), Action::Quit, true),
         ] {
             if !enabled {
                 menu = menu.disabled_option(label);
@@ -391,6 +393,12 @@ impl Core {
             });
         }
         match action {
+            Action::Quit => {
+                self.persist();
+                if self.store.borrow().is_none() || self.storage_error.borrow().is_none() {
+                    appcore::request_quit();
+                }
+            }
             Action::New => {
                 let result = self.browser.borrow_mut().new_tab();
                 match result {
@@ -1256,6 +1264,7 @@ impl View for BrowserView {
                     } else {
                         Action::New
                     }),
+                    Key::Character('q' | 'Q') => Some(Action::Quit),
                     Key::Character('w' | 'W') => {
                         Some(Action::Close(self.core.browser.borrow().tab().id))
                     }
