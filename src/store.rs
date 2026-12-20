@@ -1,10 +1,11 @@
 //! Versioned browser data; never stores a loaded-document or transport assertion.
 use crate::browser::{Browser, Entry, SearchProvider, normalize_address};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "mochios"))]
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
 };
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
@@ -152,6 +153,33 @@ impl Store {
         if self.previous.as_ref() == Some(&bytes) {
             return Ok(());
         }
+        self.replace(&bytes)?;
+        self.previous = Some(bytes);
+        Ok(())
+    }
+
+    #[cfg(target_os = "mochios")]
+    fn replace(&self, bytes: &[u8]) -> Result<(), String> {
+        let replaced = appcore::ApplicationData::open()
+            .and_then(|data| {
+                data.replace_if_unchanged(
+                    key(&self.path)?,
+                    MAX_BYTES,
+                    self.previous.as_deref(),
+                    bytes,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        if !replaced {
+            return Err(
+                "Browser data changed in another window. Restart Terra before saving.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "mochios"))]
+    fn replace(&self, bytes: &[u8]) -> Result<(), String> {
         let parent = self.path.parent().ok_or("No browser data directory")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let lock_path = self.path.with_extension("lock");
@@ -171,21 +199,23 @@ impl Store {
             .open(&temporary)
             .map_err(|e| e.to_string())?;
         let _temporary = Cleanup(temporary.clone());
-        file.write_all(&bytes)
+        file.write_all(bytes)
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
         drop(file);
         fs::rename(&temporary, &self.path).map_err(|e| e.to_string())?;
-        self.previous = Some(bytes);
         Ok(())
     }
 }
+#[cfg(not(target_os = "mochios"))]
 struct Cleanup(PathBuf);
+#[cfg(not(target_os = "mochios"))]
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
+#[cfg(not(target_os = "mochios"))]
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true);
@@ -196,6 +226,7 @@ fn private_options() -> OpenOptions {
     }
     options
 }
+#[cfg(not(target_os = "mochios"))]
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
@@ -225,19 +256,21 @@ pub(crate) fn path() -> Result<PathBuf, String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let user = std::env::var("USER").map_err(|_| "No active user")?;
-        if user.is_empty()
-            || user.len() > 64
-            || !user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err("Invalid active user".into());
-        }
-        Ok(Path::new("/libraries/applications/org.mochios.terra/users")
-            .join(user)
-            .join("browser-v1.json"))
+        Ok(PathBuf::from("browser-v1.json"))
     }
+}
+
+#[cfg(target_os = "mochios")]
+fn key(path: &Path) -> std::io::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(target_os = "mochios")]
+fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    appcore::ApplicationData::open()
+        .and_then(|data| data.read(key(path)?, MAX_BYTES))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

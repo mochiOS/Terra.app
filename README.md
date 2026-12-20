@@ -63,9 +63,9 @@ Writes are coalesced for 500 ms; final state is also saved on shutdown. This is 
 small local store, not an account-sync service. Search drafts are not saved as URLs.
 
 Linux previews use `$MOCHIOS_PREVIEW_CONFIG_ROOT/terra/browser-v1.json`, falling
-back to `$HOME/.local/share/mochios/terra/browser-v1.json`. mochiOS uses the existing
-per-user application data convention under
-`/libraries/applications/org.mochios.terra/users/<user>/browser-v1.json`.
+back to `$HOME/.local/share/mochios/terra/browser-v1.json`. mochiOS uses AppCore
+`ApplicationData` with compare-before-replace for `browser-v1.json`. The OS imports
+the previous per-user file on first access, leaving the original intact.
 The manifest declares ordinary user-filesystem and clipboard capabilities; no
 network or privileged storage right is added.
 
