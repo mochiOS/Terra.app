@@ -670,7 +670,9 @@ impl BrowserView {
             .lifecycle(Command::Activate(view.core.browser.borrow().tab().id));
         view.core.sync_address();
         let url = view.core.browser.borrow().tab().draft.clone();
-        if view.core.engine.borrow().available() && !url.is_empty() {
+        if url.is_empty() || !view.core.engine.borrow().available() {
+            view.core.focus_address();
+        } else {
             view.core.perform(Action::Open(url));
         }
         view
@@ -782,8 +784,7 @@ impl BrowserView {
             }
         }
         if tab.error.is_none() && tab.document.is_none() && !tab.loading {
-            drop(b);
-            return self.start_page();
+            return Box::new(Surface::pane().content(VStack::new()));
         }
         let (title, description) = if let Some(error) = &tab.error {
             (self.core.language.text("Unable to Open Page", "ページを開けません"), error.clone())
@@ -1586,7 +1587,7 @@ mod tests {
             let painted = |list: &DisplayList, label: &str| list.commands().iter().any(
                 |draw| matches!(draw, DrawCommand::DrawText { command } if command.text == label)
             );
-            assert!(painted(&list, "スタートページ"));
+            assert!(!painted(&list, "スタートページ"));
             for name in ["ブラウザーのタブ", "「新しいタブ」を閉じる", "新しいタブ (Ctrl+T)", "その他の操作"] {
                 assert!(nodes.iter().any(|node| node.label.as_deref() == Some(name)), "missing {name}");
             }
@@ -2486,6 +2487,20 @@ mod tests {
         );
         assert_eq!(v.core.browser.borrow().tabs.len(), 3);
     }
+    #[test]
+    fn new_tab_focuses_the_address_without_a_start_page() {
+        let v = english_browser(Box::new(crate::engine::Unavailable));
+        v.core.perform(Action::New);
+        assert!(v.core.editing_address.get());
+        assert!(v.core.address_state.value().is_empty());
+        let (list, _) = snapshot(&v, Rect::new(0., 0., 900., 600.), &Theme::LIGHT);
+        for command in list.commands() {
+            if let DrawCommand::DrawText { command } = command {
+                assert!(!(command.text == "Start Page" || command.text == "Keep your favourite websites here."));
+            }
+        }
+    }
+
     #[test]
     fn storage_errors_remain_visible_after_unrelated_browser_actions() {
         let v = english_browser(Box::new(crate::engine::Unavailable));
