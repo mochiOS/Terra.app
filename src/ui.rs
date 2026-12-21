@@ -861,7 +861,12 @@ impl BrowserView {
         let security = match b.tab().security {
             Security::Secure => self.core.language.text("Secure connection", "安全な接続"),
             Security::Insecure => self.core.language.text("Connection is not secure", "安全な接続ではありません"),
-            Security::Unknown => self.core.language.text("Connection status unavailable", "接続の安全性を確認できません"),
+            Security::Unknown if b.tab().loading => self.core.language.text("Connecting…", "接続中…"),
+            Security::Unknown if b.tab().error.is_some() => self.core.language.text("Connection failed", "接続失敗"),
+            // A committed scheme identifies the protocol, not certificate validity.
+            Security::Unknown if b.tab().document.as_ref().is_some_and(|entry| entry.url.starts_with("https://")) =>
+                self.core.language.text("HTTPS · Certificate details unavailable", "HTTPS · 証明書情報を取得できません"),
+            Security::Unknown => self.core.language.text("Connection status unavailable", "接続情報なし"),
         };
         let status = self
             .core
