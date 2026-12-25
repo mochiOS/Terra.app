@@ -965,6 +965,7 @@ impl BrowserTabs {
         let browser = self.0.browser.borrow();
         let mut tabs = Tabs::with_interaction(self.0.selected.binding(), self.0.tabs.clone())
             .compact_style()
+            .close_on_hover(true)
             .item_width(self.item_width(available, theme))
             .accessibility_label(self.0.language.text("Browser tabs", "ブラウザーのタブ"));
         if self.0.editing_address.get() {
