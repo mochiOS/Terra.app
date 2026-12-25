@@ -1,4 +1,5 @@
 //! Retained native browser chrome; page rendering belongs to the engine adapter.
+use appcore::viewkit::theme::component_metrics::web_toolbar as ui_size;
 mod library;
 use crate::{
     browser::{Browser, DownloadState, Entry, SearchProvider},
@@ -689,7 +690,7 @@ impl BrowserView {
     /// reserves system controls and keeps this view alive across tab updates.
     pub(crate) fn titlebar(&self) -> TitleBar {
         TitleBar::new()
-            .height(Theme::current().layout.top_bar_height.max(40.0))
+            .height(Theme::current().layout.top_bar_height.max(ui_size::MIN_HEIGHT))
             .background(RectangleColor::SubtleSurface)
             .separator(true)
             .center(drag_region(BrowserTitleBar(self.clone())).including_controls())
@@ -851,7 +852,7 @@ impl BrowserView {
             layout = layout.child(
                 NavigationSplitView::new(self.panel(), self.page())
                     .adaptive_sidebar(theme)
-                    .minimum_detail_width(160.)
+                    .minimum_detail_width(ui_size::DETAIL_MIN)
                     .sidebar_placement(SidebarPlacement::Trailing)
                     .layout()
                     .flex_grow(1.0),
@@ -899,7 +900,7 @@ impl View for BrowserTitleBar {
     fn measure(&self, c: Constraints, m: &mut MeasureContext<'_>) -> Size {
         c.constrain(Size::new(
             c.maximum.width,
-            m.theme.layout.top_bar_height.max(40.0),
+            m.theme.layout.top_bar_height.max(ui_size::MIN_HEIGHT),
         ))
     }
     fn paint(&self, b: Rect, c: &mut PaintContext<'_>) {
