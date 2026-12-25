@@ -473,7 +473,7 @@ impl BrowserView {
         };
         let mut toolbar = ActionToolbar::new(self.core.panel_toolbar.clone())
             .title(title)
-            .trailing(
+            .leading(
                 Action::ClosePanel,
                 self.core
                     .icon(self.core.language.text("Close Sidebar", "サイドバーを閉じる"), SymbolName::X, Action::ClosePanel),

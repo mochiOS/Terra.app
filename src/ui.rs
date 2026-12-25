@@ -850,7 +850,7 @@ impl BrowserView {
         } else {
             layout = layout.child(
                 NavigationSplitView::new(self.panel(), self.page())
-                    .flexible_sidebar(160., theme.layout.navigation_sidebar_width, 320.)
+                    .adaptive_sidebar(theme)
                     .minimum_detail_width(160.)
                     .sidebar_placement(SidebarPlacement::Trailing)
                     .layout()
@@ -1663,7 +1663,7 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c,DrawCommand::DrawText{command} if command.text=="Engine page"))
         );
-        assert!(list.commands().iter().any(|c|matches!(c,DrawCommand::DrawText{command} if command.text=="Connection status unavailable")));
+        assert!(list.commands().iter().any(|c|matches!(c,DrawCommand::DrawText{command} if command.text=="HTTPS · Certificate details unavailable")));
         v.core.perform(Action::ClearHistory);
         assert!(v.core.browser.borrow().history.is_empty());
         assert_eq!(v.core.browser.borrow().bookmarks.len(), 1);
