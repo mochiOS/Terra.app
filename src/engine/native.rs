@@ -891,6 +891,7 @@ unsafe fn worker(
     let mut pages = BTreeMap::<TabId, WorkerPage>::new();
     let mut downloads = BTreeMap::<u64, appcore::DocumentFile>::new();
     let mut shutdown = false;
+    let mut visible = active;
     let mut prepare = (api.features & PREPARE_FEATURE != 0).then_some(active);
     while !shutdown && !stop.load(Ordering::Acquire) {
         for _ in 0..64 {
@@ -929,7 +930,19 @@ unsafe fn worker(
                         unsafe { api.view_destroy.unwrap()(p.raw) };
                     }
                 }
-                Ok(Request::Browser(Command::Activate(_))) => {}
+                Ok(Request::Browser(Command::Activate(id))) => {
+                    if id != visible {
+                        // WebKit retains the latest surface. Drop only our ViewKit copy
+                        // and force a fresh lease when this tab becomes visible again.
+                        if let Some(page) = pages.get_mut(&visible) {
+                            if let Ok(mut image) = page.state.image.lock() {
+                                *image = None;
+                            }
+                            page.serial = 0;
+                        }
+                        visible = id;
+                    }
+                }
                 Ok(Request::Browser(cmd)) => {
                     if let Some((id, mut op)) = operation(&cmd) {
                         if op.kind == 4 && callback.local.contains_key(&id) {
@@ -1106,6 +1119,7 @@ unsafe fn worker(
             }
             let mut new_frame = false;
             for (&id, p) in pages.iter_mut() {
+                if id != visible { continue; }
                 let mut frame: Frame = unsafe { std::mem::zeroed() };
                 frame.size = size_of::<Frame>() as u32;
                 if unsafe { api.acquire.unwrap()(p.raw, &mut frame) } == 0 {
@@ -1495,6 +1509,19 @@ mod worker_tests {
         assert_eq!(PREPARED.load(Ordering::SeqCst), 1);
         assert!(engine.pages[&42].state.image.lock().unwrap().is_some());
         assert!(RELEASED.load(Ordering::SeqCst) > 0);
+        engine.send(Command::Create(43)).unwrap();
+        engine.send(Command::Navigate {
+            tab: 43, navigation: 9, url: "https://example.test/".into(),
+        }).unwrap();
+        for (active, hidden) in [(43, 42), (42, 43)] {
+            engine.send(Command::Activate(active)).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while engine.pages[&active].state.image.lock().unwrap().is_none() && Instant::now() < until {
+                thread::sleep(TICK);
+            }
+            assert!(engine.pages[&hidden].state.image.lock().unwrap().is_none());
+            assert!(engine.pages[&active].state.image.lock().unwrap().is_some());
+        }
         // Even a retained page and a saturated input queue must not retain the worker.
         let retained_page = engine.page(42).unwrap();
         for _ in 0..512 {

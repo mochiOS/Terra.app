@@ -212,6 +212,7 @@ fn session(
     notifier: Option<&UiNotifier>,
 ) -> io::Result<()> {
     let mut pages = BTreeMap::new();
+    let mut visible = active;
     let mut first = Some(active);
     let mut navigated = false;
     while !stop.load(Ordering::Acquire) {
@@ -228,6 +229,14 @@ fn session(
                     Action::Browser(Command::Create(id))
                 }
                 Request::Browser(command) => {
+                    if let Command::Activate(id) = &command {
+                        if visible != *id {
+                            if let Some((state, _)) = pages.get(&visible) {
+                                *state.image.lock().map_err(|_| invalid())? = None;
+                            }
+                            visible = *id;
+                        }
+                    }
                     navigated |= matches!(&command, Command::Navigate { .. });
                     if let Command::Close(id) = &command {
                         pages.remove(id);
@@ -269,7 +278,9 @@ fn session(
         if let Some(frame) = response.frame {
             let state = &pages.get(&frame.tab).ok_or_else(invalid)?.0;
             let image = decode(&mut socket, &frame)?;
-            *state.image.lock().map_err(|_| invalid())? = Some(image);
+            if frame.tab == visible {
+                *state.image.lock().map_err(|_| invalid())? = Some(image);
+            }
         }
         for event in response.events {
             // The current bridge exposes navigation only. In particular a
@@ -315,6 +326,7 @@ pub(super) fn serve(api: Api) -> Result<(), String> {
 
 fn serve_session(socket: &mut File, engine: &mut Native) -> io::Result<()> {
     let mut previous = BTreeMap::new();
+    let mut visible = None;
     let mut initial = true;
     loop {
         let batch: Batch = match receive(socket) {
@@ -324,10 +336,17 @@ fn serve_session(socket: &mut File, engine: &mut Native) -> io::Result<()> {
         if batch.actions.len() > MAX_BATCH || initial != batch.first.is_some() {
             return Err(invalid());
         }
+        if initial { visible = batch.first; }
         initial = false;
         for action in batch.actions {
             match action {
                 Action::Browser(cmd) => {
+                    if let Command::Activate(id) = &cmd {
+                        if visible != Some(*id) {
+                            previous.clear();
+                            visible = Some(*id);
+                        }
+                    }
                     if let Command::Close(id) = &cmd {
                         previous.remove(id);
                     }
@@ -363,6 +382,7 @@ fn serve_session(socket: &mut File, engine: &mut Native) -> io::Result<()> {
         };
         let mut next = None;
         for (&tab, page) in &engine.pages {
+            if Some(tab) != visible { continue; }
             let latest = page.state.image.lock().map_err(|_| invalid())?.clone();
             if let Some(image) = latest {
                 if previous.get(&tab) != Some(&image) {
