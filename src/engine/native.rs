@@ -166,7 +166,6 @@ impl Native {
                         worker(&api, active, requests, output, stopped, observations, notifier.as_ref());
                     }
                 } else if let Err(error) = transport::connect(active, requests, &output, &stopped, notifier.as_ref()) {
-                    eprintln!("Terra: WebKit process: {error}");
                     let _ = reason.set(if error.raw_os_error() == Some(libc::ENOMEM) {
                         std::io::ErrorKind::OutOfMemory
                     } else {
