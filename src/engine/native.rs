@@ -843,15 +843,16 @@ unsafe fn copy_frame(frame: &Frame) -> Result<ImageData, String> {
         return Err("WebKit returned an invalid frame.".into());
     }
     let bytes = unsafe { std::slice::from_raw_parts(frame.pixels, storage) };
-    let pixels = if row == frame.stride {
-        bytes.to_vec()
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(total)
+        .map_err(|_| "Not enough memory for the browser frame.".to_owned())?;
+    if row == frame.stride {
+        pixels.extend_from_slice(bytes);
     } else {
-        let mut pixels = Vec::with_capacity(total);
         for line in bytes.chunks_exact(frame.stride) {
             pixels.extend_from_slice(&line[..row]);
         }
-        pixels
-    };
+    }
     ImageData::from_premultiplied_rgba8(frame.width, frame.height, pixels)
         .map_err(|e| e.to_string())
 }
