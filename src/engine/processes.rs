@@ -265,6 +265,8 @@ impl Helpers {
             .env("FONTCONFIG_PATH", "/system/libraries/webkit")
             .env("GIO_USE_TLS", "mochios")
             .env("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1")
+            // WPE defaults to /var/tmp outside the helper temporary-file grant.
+            .env("WPE_SHELL_MEDIA_DISK_CACHE_PATH", "/tmp")
             .env(
                 "LD_LIBRARY_PATH",
                 "/system/libraries:/system/libraries/webkit",
