@@ -74,6 +74,17 @@ def has_engine_dependency(binary):
     return bool(re.search(r'\(NEEDED\).*\[libwebkit\.so\.1\]', dynamic))
 
 
+def remap_cargo_home(flags, cargo_home):
+    """Preserve the SDK fingerprint when it already hides this Cargo home."""
+    for option, mapping in zip(flags, flags[1:]):
+        if option == '--remap-path-prefix':
+            source, sep, dest = mapping.rpartition('=')
+            if (sep and dest in ('/build', '/build/cargo') and pathlib.Path(source).is_absolute()
+                    and cargo_home.is_relative_to(source)):
+                return flags
+    return [*flags, '--remap-path-prefix', str(cargo_home) + '=/build/cargo']
+
+
 def build(sdk_file, output, shared_sdk=None, webkit_prefix=None, *, engine_probe=False, client=False):
     """Compile against SDK metadata, without invoking the OS build system."""
     if engine_probe and webkit_prefix is None:
@@ -100,14 +111,20 @@ def build(sdk_file, output, shared_sdk=None, webkit_prefix=None, *, engine_probe
     # Panic locations retain registry paths even when debug sections are stripped.
     # Resolve Cargo's actual cache independently of the caller's SDK location.
     cargo_home = pathlib.Path(os.environ.get('CARGO_HOME', str(pathlib.Path.home() / '.cargo'))).expanduser().resolve()
-    flags += ['--remap-path-prefix', str(cargo_home) + '=/build/cargo']
+    flags = remap_cargo_home(flags, cargo_home)
+    # The shared linker changes libstd itself. A common target directory
+    # would invalidate the static SDK artifacts on every engine build.
+    target_dir = pathlib.Path(sdk['target_dir'])
+    if webkit_prefix:
+        target_dir = target_dir / 'terra-engine'
+
     env.update(RUSTC=sdk['rustc'], RUSTDOC=sdk['rustdoc'], CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags))
     env.pop('RUSTFLAGS', None)
     args = [sdk['cargo'], 'build', '--offline', '-Z', 'build-std=std,panic_abort,compiler_builtins', '-Z', 'json-target-spec']
     for config in sdk['cargo_config']:
         args += ['--config', config]
     target = 'terra-engine' if webkit_prefix and not engine_probe else 'terra'
-    args += ['--release', '--target', sdk['target'], '--target-dir', sdk['target_dir'], '--manifest-path', staging / 'Cargo.toml', '--bin', target]
+    args += ['--release', '--target', sdk['target'], '--target-dir', target_dir, '--manifest-path', staging / 'Cargo.toml', '--bin', target]
     if client:
         args += ['--features', 'engine-client']
     if webkit_prefix:
@@ -115,7 +132,7 @@ def build(sdk_file, output, shared_sdk=None, webkit_prefix=None, *, engine_probe
     if engine_probe:
         args += ['--features', 'engine-probe']
     run(args, env=env, cwd=staging)
-    binary = pathlib.Path(sdk['target_dir']) / pathlib.Path(sdk['target']).stem / 'release' / target
+    binary = target_dir / pathlib.Path(sdk['target']).stem / 'release' / target
     elf(binary)
     return binary
 

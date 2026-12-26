@@ -38,9 +38,16 @@ class Packaging(unittest.TestCase):
                     module.stage(binary,root/'out',engine)
                 self.assertFalse((root/'out/product').exists())
 
-if __name__=='__main__':unittest.main()
 
 class NativeEngineBuild(unittest.TestCase):
+    def test_cargo_home_preserves_sdk_flags_only_under_a_remapped_directory(self):
+        flags = ['-C', 'debuginfo=1', '--remap-path-prefix', '/home/test=/build']
+        self.assertEqual(module.remap_cargo_home(flags, pathlib.Path('/home/test/.cargo')), flags)
+        for path in ['/home/test2/.cargo', '/opt/shared']:
+            self.assertEqual(module.remap_cargo_home(flags, pathlib.Path(path)),
+                             flags + ['--remap-path-prefix', path + '=/build/cargo'])
+
+
     def test_final_linker_replaces_static_sdk_flags_without_losing_remapping(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp); shared=root/'sdk'; prefix=root/'deps'
@@ -127,3 +134,7 @@ class NativeProbeIsolation(unittest.TestCase):
             result = subprocess.run([sys.executable, str(module.ROOT / 'tools/build.py'), *args], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('--engine-probe requires build', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
