@@ -113,7 +113,7 @@ pub(super) struct Native {
     events: Receiver<Event>,
     pages: BTreeMap<TabId, Rc<Page>>,
     updates: Option<UiSubscription>,
-    alive: Arc<AtomicBool>,
+    exit: Arc<std::sync::OnceLock<std::io::ErrorKind>>,
     zoom: bool,
     transfers: bool,
     ime: bool,
@@ -143,8 +143,8 @@ impl Native {
         // invalidates the window after draining this coalesced notification.
         let updates = UiSubscription::new(|| {}).ok();
         let notifier = updates.as_ref().map(UiSubscription::notifier);
-        let alive = Arc::new(AtomicBool::new(true));
-        let running = alive.clone();
+        let exit = Arc::new(std::sync::OnceLock::new());
+        let reason = exit.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let diagnostics = Arc::new(super::processes::Diagnostics::default());
@@ -166,11 +166,14 @@ impl Native {
                         worker(&api, active, requests, output, stopped, observations, notifier.as_ref());
                     }
                 } else if let Err(error) = transport::connect(active, requests, &output, &stopped, notifier.as_ref()) {
-                    let _ = output.try_send(Event::FileOperationFailed {
-                        message: format!("WebKit process: {error}"),
+                    eprintln!("Terra: WebKit process: {error}");
+                    let _ = reason.set(if error.raw_os_error() == Some(libc::ENOMEM) {
+                        std::io::ErrorKind::OutOfMemory
+                    } else {
+                        error.kind()
                     });
                 }
-                running.store(false, Ordering::Release);
+                reason.get_or_init(|| std::io::ErrorKind::UnexpectedEof);
                 if let Some(ui) = notifier {
                     ui.notify();
                 }
@@ -182,7 +185,7 @@ impl Native {
             events,
             pages: BTreeMap::new(),
             updates,
-            alive,
+            exit,
             zoom: api.is_none_or(|api| api.features & 2 != 0),
             ime: api.is_some_and(|api| api.features & 4 != 0),
             transfers: api.is_some_and(|api| api.features & 16 != 0 && api.file_choose.is_some() && api.download_control.is_some() && api.download_read.is_some()),
@@ -206,7 +209,10 @@ impl Engine for Native {
         }
     }
     fn available(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.exit.get().is_none()
+    }
+    fn stop_reason(&self) -> Option<std::io::ErrorKind> {
+        self.exit.get().copied()
     }
     fn features(&self) -> Features {
         Features {

@@ -202,6 +202,9 @@ pub(crate) trait Engine {
     }
     /// Whether an engine has actually been attached to this browser instance.
     fn available(&self) -> bool;
+    fn stop_reason(&self) -> Option<std::io::ErrorKind> {
+        None
+    }
     /// Enqueues an operation, or returns a user-facing failure without success.
     fn send(&mut self, command: Command) -> Result<(), String>;
     /// Returns the next queued notification without waiting.

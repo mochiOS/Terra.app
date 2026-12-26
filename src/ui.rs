@@ -795,7 +795,24 @@ impl BrowserView {
         if tab.error.is_none() && tab.document.is_none() && !tab.loading {
             return Box::new(Surface::pane().content(VStack::new()));
         }
-        let (title, description) = if let Some(error) = &tab.error {
+        let engine = self.core.engine.borrow();
+        let (title, description) = if !engine.available() {
+            let language = self.core.language;
+            match engine.stop_reason() {
+                Some(std::io::ErrorKind::OutOfMemory) => (
+                    language.text("Not enough memory to open this page", "メモリが不足しています"),
+                    language.text("Close other apps, then restart Terra.", "ほかのアプリを閉じてから、Terraを起動し直してください。").into(),
+                ),
+                Some(_) => (
+                    language.text("The browsing engine stopped", "ブラウザーエンジンが停止しました"),
+                    language.text("Restart Terra to open this page.", "ページを開くにはTerraを起動し直してください。").into(),
+                ),
+                None => (
+                    language.text("Unable to Open Page", "ページを開けません"),
+                    language.text("The browsing engine is not connected.", "ブラウザーエンジンに接続されていません。").into(),
+                ),
+            }
+        } else if let Some(error) = &tab.error {
             (self.core.language.text("Unable to Open Page", "ページを開けません"), error.clone())
         } else if tab.document.is_some() || tab.loading {
             (
@@ -810,16 +827,9 @@ impl BrowserView {
             .gap(StackGap::Medium)
             .child(Text::styled(title, TextRole::TitleSmall))
             .child(Text::body(description).tone(TextTone::Secondary));
-        if !self.core.engine.borrow().available() {
+        if tab.error.is_some() && engine.available() {
             content = content.child(
-                Text::caption(self.core.language.text("The browsing engine is not connected.", "ブラウザーエンジンに接続されていません。")).tone(TextTone::Secondary),
-            );
-        }
-        if tab.error.is_some() {
-            content = content.child(
-                self.core
-                    .button(self.core.language.text("Try Again", "再試行"), None, Action::Navigate)
-                    .enabled(self.core.engine.borrow().available()),
+                self.core.button(self.core.language.text("Try Again", "再試行"), None, Action::Navigate),
             );
         }
         Box::new(Scroll::vertical(ContentArea::pane(content)))
