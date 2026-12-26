@@ -1078,6 +1078,7 @@ unsafe fn worker(
         if let Some(ui) = notifier.filter(|_| sent_events) {
             ui.notify();
         }
+        let cycle = std::time::Instant::now();
         let mut delay = TICK;
         if !context.is_null() && callback.queue.len() < 256 {
             for (&id, p) in pages.iter_mut() {
@@ -1149,7 +1150,9 @@ unsafe fn worker(
                 ui.notify();
             }
         }
-        thread::sleep(delay);
+        // Dispatch and surface acquisition count towards the frame interval.
+        // Always leave time for the WebProcess and compositor under load.
+        thread::sleep(delay.saturating_sub(cycle.elapsed()).max(Duration::from_millis(2)));
     }
     for event in callback.queue.drain(..) {
         let _ = output.try_send(event);

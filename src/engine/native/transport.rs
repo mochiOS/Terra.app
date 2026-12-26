@@ -68,6 +68,10 @@ fn receive<T: serde::de::DeserializeOwned>(input: &mut impl Read) -> io::Result<
 // Keep text and solid areas cheap over a local stream. No compression for
 // noisy frames once their representation would exceed the raw RGBA length.
 fn encode(pixels: &[u8]) -> Option<Vec<u8>> {
+    // Don't spend a frame encoding photographic content or allocate a
+    // second full surface just to discard it. Raw transfer is always valid.
+    const MAX_RUN_BYTES: usize = 512 * 1024;
+    let limit = pixels.len().min(MAX_RUN_BYTES);
     let mut encoded = Vec::new();
     let (mut rest, tail) = pixels.as_chunks::<4>();
     if !tail.is_empty() {
@@ -87,7 +91,7 @@ fn encode(pixels: &[u8]) -> Option<Vec<u8>> {
         while count < run.len() && run[count] == *first {
             count += 1;
         }
-        if encoded.len() + 6 >= pixels.len() {
+        if encoded.len() + 6 >= limit || encoded.try_reserve(6).is_err() {
             return None;
         }
         encoded.extend_from_slice(&(count as u16).to_le_bytes());
@@ -111,33 +115,44 @@ fn decode(input: &mut impl Read, frame: &Pixels) -> io::Result<ImageData> {
     {
         return Err(invalid());
     }
-    let mut data = vec![0; bytes];
-    input.read_exact(&mut data)?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(total)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     if frame.runs {
-        let mut raw = Vec::with_capacity(total);
-        for run in data.chunks_exact(6) {
-            let count = u16::from_le_bytes([run[0], run[1]]) as usize;
-            if count == 0 || count * 4 > total - raw.len() {
-                return Err(invalid());
-            }
-            if run[2..].iter().all(|&b| b == run[2]) {
-                raw.resize(raw.len() + count * 4, run[2]);
-            } else {
-                let start = raw.len();
-                raw.extend_from_slice(&run[2..]);
-                let end = start + count * 4;
-                while raw.len() < end {
-                    let take = (raw.len() - start).min(end - raw.len());
-                    raw.extend_from_within(start..start + take);
+        // Read whole records without consuming bytes from the next reply.
+        let mut scratch = [0u8; 6 * 2048];
+        let mut remaining = bytes;
+        while remaining != 0 {
+            let take = remaining.min(scratch.len());
+            let data = &mut scratch[..take];
+            input.read_exact(data)?;
+            remaining -= take;
+            for run in data.chunks_exact(6) {
+                let count = u16::from_le_bytes([run[0], run[1]]) as usize;
+                if count == 0 || count * 4 > total - raw.len() {
+                    return Err(invalid());
+                }
+                if run[2..].iter().all(|&b| b == run[2]) {
+                    raw.resize(raw.len() + count * 4, run[2]);
+                } else {
+                    let start = raw.len();
+                    raw.extend_from_slice(&run[2..]);
+                    let end = start + count * 4;
+                    while raw.len() < end {
+                        let take = (raw.len() - start).min(end - raw.len());
+                        raw.extend_from_within(start..start + take);
+                    }
                 }
             }
         }
         if raw.len() != total {
             return Err(invalid());
         }
-        data = raw;
+    } else {
+        raw.resize(total, 0);
+        input.read_exact(&mut raw)?;
     }
-    ImageData::from_premultiplied_rgba8(w, h, data).map_err(|_| invalid())
+    ImageData::from_premultiplied_rgba8(w, h, raw).map_err(|_| invalid())
 }
 
 fn pair() -> io::Result<(File, File)> {
@@ -555,6 +570,19 @@ mod tests {
         assert_eq!(reply_delay(Duration::ZERO), TICK);
         assert_eq!(reply_delay(Duration::from_millis(10)), Duration::from_millis(6));
         assert_eq!(reply_delay(Duration::from_secs(3)), Duration::from_millis(2));
+    }
+
+    #[test]
+    fn chunked_frame_leaves_next_reply_intact() {
+        let pixels: Vec<u8> = (0..4096u32).flat_map(|i| i.to_le_bytes().repeat(2)).collect();
+        let mut encoded = encode(&pixels).unwrap();
+        let frame = Pixels { tab: 1, width: 128, height: 64, bytes: encoded.len() as u32, runs: true };
+        encoded.push(42);
+        let mut input = encoded.as_slice();
+        assert_eq!(decode(&mut input, &frame).unwrap().premultiplied_rgba8(), pixels);
+        assert_eq!(input, &[42]);
+        assert!(decode(&mut &encoded[..encoded.len()-2], &frame).is_err());
+        assert!(encode(&pixels.repeat(32)).is_none());
     }
 
     #[test]
