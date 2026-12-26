@@ -1284,19 +1284,18 @@ impl View for BrowserView {
                     Key::Character('-') => Some(Action::Zoom(-10)),
                     Key::Character('0') => Some(Action::Zoom(0)),
                     Key::Character('j' | 'J') => Some(Action::Downloads),
-                    Key::Character('1'..='9') => {
-                        if let Key::Character(digit) = key {
-                            let visible = self.core.browser.borrow().visible_tabs();
-                            let position = if *digit == '9' {
-                                visible.len() - 1
-                            } else {
-                                (*digit as usize - '1' as usize).min(visible.len() - 1)
-                            };
-                            self.core.select(visible[position]);
+                    Key::Character(digit @ '1'..='9') => {
+                        let visible = self.core.browser.borrow().visible_tabs();
+                        let target = if *digit == '9' {
+                            visible.last()
+                        } else {
+                            visible.get(*digit as usize - '1' as usize)
+                        };
+                        if let Some(&index) = target {
+                            self.core.select(index);
                             c.request_redraw();
-                            return EventResult::Consumed;
                         }
-                        None
+                        return EventResult::Consumed;
                     }
                     Key::Character('b' | 'B') => Some(Action::Bookmarks),
                     Key::Character('l' | 'L') => {
@@ -2030,6 +2029,44 @@ mod tests {
                 assert!(!list.commands().iter().any(|c|matches!(c,DrawCommand::DrawText{command} if matches!(command.text.as_str(),"File"|"Edit"|"View"|"More"))));
             }
         }
+    }
+
+    #[test]
+    fn numbered_shortcuts_ignore_missing_tabs_in_the_active_group() {
+        let v = english_browser(Box::new(crate::engine::Unavailable));
+        v.core.perform(Action::NewGroup);
+        v.core.bookmark_title.set_value("Research");
+        v.core.perform(Action::CreateGroup);
+        v.core.perform(Action::New);
+        v.core.select(1);
+        v.core.focus_address();
+        v.core.address_state.set_value("unsent.example");
+        let b = Rect::new(0., 0., 800., 600.);
+        let theme = Theme::LIGHT;
+        let mut d = EventDispatcher::new();
+        let mut text = TextMeasurer::new();
+        let mut c = EventContext::new(&theme, &theme.typography, &mut text);
+        d.set_accessibility_nodes(&snapshot(&v, b, &theme).1);
+        d.dispatch(&window(&v), b, &PlatformEvent::Focused(true), &mut c);
+        let mut press = |digit| {
+            d.dispatch(
+                &window(&v),
+                b,
+                &PlatformEvent::KeyPressed {
+                    key: Key::Character(digit),
+                    modifiers: KeyModifiers::from_bits(KeyModifiers::CONTROL),
+                },
+                &mut c,
+            );
+            v.core.browser.borrow().active
+        };
+        assert_eq!(press('3'), 1);
+        assert_eq!(press('8'), 1);
+        assert_eq!(v.core.address_state.value(), "unsent.example");
+        assert!(v.core.address_state.is_focused());
+        assert_eq!(press('2'), 2);
+        assert_eq!(press('1'), 1);
+        assert_eq!(press('9'), 2);
     }
 
     #[test]
