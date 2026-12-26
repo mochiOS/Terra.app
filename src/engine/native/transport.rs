@@ -174,6 +174,49 @@ fn pair() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
+// Blank tabs are owned by the browser UI. Do not load the signed engine
+// until it has a document to process. Keep only live pages, not the history
+// of tab changes or pointer events delivered to an empty surface.
+struct Startup {
+    active: TabId,
+    pending: VecDeque<Request>,
+}
+
+fn wait_for_document(
+    mut active: TabId,
+    requests: &Receiver<Request>,
+    stop: &AtomicBool,
+) -> io::Result<Option<Startup>> {
+    let mut pages = BTreeMap::new();
+    while !stop.load(Ordering::Acquire) {
+        let request = match requests.recv_timeout(Duration::from_millis(200)) {
+            Ok(request) => request,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        };
+        match request {
+            Request::Create(id, state) => {
+                pages.insert(id, state);
+            }
+            Request::Browser(Command::Close(id)) => {
+                pages.remove(&id);
+            }
+            Request::Browser(Command::Activate(id)) => active = id,
+            Request::Input(..) => continue,
+            Request::Browser(_) => {
+                let mut pending = VecDeque::new();
+                // The active page must exist even if the first batch fills.
+                pending.push_back(Request::Create(active, pages.remove(&active).ok_or_else(invalid)?));
+                pending.extend(pages.into_iter().map(|(id, state)| Request::Create(id, state)));
+                pending.push_back(request);
+                return Ok(Some(Startup { active, pending }));
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn connect(
     active: TabId,
     requests: Receiver<Request>,
@@ -181,6 +224,12 @@ pub(super) fn connect(
     stop: &AtomicBool,
     notifier: Option<&UiNotifier>,
 ) -> io::Result<()> {
+    let Some(startup) = wait_for_document(active, &requests, stop)? else {
+        return Ok(());
+    };
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let (socket, host) = pair()?;
     let mut command = ProcessCommand::new(Executable::main("terra-engine")?);
     command
@@ -198,7 +247,7 @@ pub(super) fn connect(
     let mut child = super::super::processes::spawn_helper(|| command.spawn())?;
     drop(command);
     drop(host);
-    let result = session(socket, active, requests, output, stop, notifier);
+    let result = session(socket, startup, requests, output, stop, notifier);
     // EOF requests orderly shutdown of the host and both signed children.
     let deadline = Instant::now() + Duration::from_millis(1500);
     while child.try_wait()?.is_none() {
@@ -220,20 +269,21 @@ fn reply_delay(elapsed: Duration) -> Duration {
 
 fn session(
     mut socket: File,
-    active: TabId,
+    startup: Startup,
     requests: Receiver<Request>,
     output: &SyncSender<Event>,
     stop: &AtomicBool,
     notifier: Option<&UiNotifier>,
 ) -> io::Result<()> {
     let mut pages = BTreeMap::new();
+    let Startup { active, mut pending } = startup;
     let mut visible = active;
     let mut first = Some(active);
     let mut navigated = false;
     while !stop.load(Ordering::Acquire) {
         let mut actions = Vec::new();
         for _ in 0..MAX_BATCH {
-            let request = match requests.try_recv() {
+            let request = match pending.pop_front().map(Ok).unwrap_or_else(|| requests.try_recv()) {
                 Ok(request) => request,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -448,7 +498,11 @@ mod tests {
         }))
         .unwrap();
         let client =
-            thread::spawn(move || session(ui, 7, requests, &output, &AtomicBool::new(false), None));
+            thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let startup = wait_for_document(7, &requests, &stop)?.unwrap();
+                session(ui, startup, requests, &output, &stop, None)
+            });
         let batch: Batch = receive(&mut host).unwrap();
         assert_eq!(batch.first, Some(7));
         assert!(matches!(
@@ -506,6 +560,42 @@ mod tests {
     }
 
     #[test]
+    fn blank_tabs_never_launch_the_host_and_closed_pages_are_released() {
+        let (tx, requests) = mpsc::sync_channel(4);
+        let page = Arc::new(PageState::default());
+        tx.send(Request::Create(1, page.clone())).unwrap();
+        tx.send(Request::Browser(Command::Activate(1))).unwrap();
+        tx.send(Request::Browser(Command::Close(1))).unwrap();
+        drop(tx);
+        assert!(wait_for_document(1, &requests, &AtomicBool::new(false)).unwrap().is_none());
+        assert_eq!(Arc::strong_count(&page), 1);
+    }
+
+    #[test]
+    fn first_visit_uses_the_current_tab_and_preserves_following_commands() {
+        let (tx, requests) = mpsc::channel();
+        for id in 1..=80 {
+            tx.send(Request::Create(id, Arc::new(PageState::default()))).unwrap();
+            tx.send(Request::Browser(Command::Activate(id))).unwrap();
+            if id < 79 {
+                tx.send(Request::Browser(Command::Close(id))).unwrap();
+            }
+        }
+        tx.send(Request::Browser(Command::Navigate {
+            tab: 80, navigation: 1, url: "https://example.test/".into(),
+        })).unwrap();
+        tx.send(Request::Browser(Command::Activate(79))).unwrap();
+        let mut startup = wait_for_document(1, &requests, &AtomicBool::new(false)).unwrap().unwrap();
+        assert_eq!(startup.active, 80);
+        assert!(matches!(startup.pending.make_contiguous(), [
+            Request::Create(80, _),
+            Request::Create(79, _),
+            Request::Browser(Command::Navigate { tab: 80, .. }),
+        ]));
+        assert!(matches!(requests.try_recv(), Ok(Request::Browser(Command::Activate(79)))));
+    }
+
+    #[test]
     fn prepared_host_is_idle_until_user_navigation() {
         use std::os::unix::net::UnixStream;
 
@@ -515,7 +605,7 @@ mod tests {
         let (output, _events) = mpsc::sync_channel(8);
         tx.send(Request::Create(9, Arc::new(PageState::default()))).unwrap();
         let client =
-            thread::spawn(move || session(ui, 9, requests, &output, &AtomicBool::new(false), None));
+            thread::spawn(move || session(ui, Startup { active: 9, pending: VecDeque::new() }, requests, &output, &AtomicBool::new(false), None));
         let first: Batch = receive(&mut host).unwrap();
         assert_eq!(first.first, Some(9));
         let empty = Reply {
