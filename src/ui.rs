@@ -413,23 +413,35 @@ impl Core {
                 }
             }
             Action::Close(id) => {
-                let old: Vec<_> = self.browser.borrow().tabs.iter().map(|t| t.id).collect();
-                if !old.contains(&id) {
-                    return;
+                let (foreground, last) = {
+                    let b = self.browser.borrow();
+                    if !b.tabs.iter().any(|tab| tab.id == id) {
+                        return;
+                    }
+                    (b.tab().id == id, b.tabs.len() == 1)
+                };
+                if foreground && self.finding.get() {
+                    self.library_action(Action::CloseFind);
                 }
                 if let Err(e) = self.browser.borrow_mut().close(id) {
                     *self.feedback.borrow_mut() = Some(e);
                     return;
                 }
                 self.lifecycle(Command::Close(id));
-                let active = self.browser.borrow().tab().id;
-                if !old.contains(&active) {
-                    self.lifecycle(Command::Create(active));
-                }
-                self.lifecycle(Command::Activate(active));
-                self.sync_address();
-                if self.browser.borrow().tab().document.is_none() {
-                    self.focus_address();
+                if foreground {
+                    let active = self.browser.borrow().tab().id;
+                    if last {
+                        self.lifecycle(Command::Create(active));
+                    }
+                    self.activate_tab(active);
+                    let blank = {
+                        let b = self.browser.borrow();
+                        let tab = b.tab();
+                        tab.document.is_none() && !tab.loading && tab.error.is_none()
+                    };
+                    if blank {
+                        self.focus_address();
+                    }
                 }
             }
             Action::Reopen => {
@@ -551,6 +563,9 @@ impl Core {
             b.active = index;
             b.tab().id
         };
+        self.activate_tab(id);
+    }
+    fn activate_tab(&self, id: TabId) {
         self.lifecycle(Command::Activate(id));
         self.schedule_save();
         self.editing_address.set(false);
@@ -1686,6 +1701,28 @@ mod tests {
         commit(&v, &h, "http://example.org/", Security::Insecure);
         let (list, _) = snapshot(&v, Rect::new(0., 0., 800., 600.), &Theme::LIGHT);
         assert!(list.commands().iter().any(|c| matches!(c,DrawCommand::DrawText{command} if command.text=="Connection is not secure")));
+    }
+    #[test]
+    fn closing_tabs_tracks_the_active_address_editor() {
+        let h = Harness::default();
+        let v = english_browser(Box::new(h.clone()));
+        let (page, _) = commit(&v, &h, "https://example.org/", Security::Secure);
+        v.core.perform(Action::New);
+        let blank = v.core.browser.borrow().tab().id;
+        assert!(v.core.editing_address.get());
+        v.core.perform(Action::Close(blank));
+        assert!(!v.core.editing_address.get());
+        assert!(!v.core.focus_address.get());
+        assert_eq!(v.core.address_state.value(), "https://example.org/");
+        v.core.perform(Action::New);
+        v.core.address_state.set_value("unsent");
+        v.core.perform(Action::Close(page));
+        assert!(v.core.editing_address.get());
+        assert_eq!(v.core.address_state.value(), "unsent");
+        let last = v.core.browser.borrow().tab().id;
+        v.core.perform(Action::Close(last));
+        assert!(v.core.editing_address.get());
+        assert_eq!(v.core.address_state.value(), "");
     }
     #[test]
     fn per_tab_drafts_and_closed_sessions_do_not_leak_into_other_tabs() {
