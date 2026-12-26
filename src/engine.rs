@@ -255,13 +255,19 @@ pub(crate) fn connect() -> Box<dyn Engine> {
     #[cfg(all(target_os = "mochios", feature = "engine-client", not(feature = "webkit-engine")))]
     match native::Native::connect_remote() {
         Ok(engine) => return Box::new(engine),
-        Err(error) => eprintln!("Terra: {error}"),
+        Err(error) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Terra: {error}");
+        }
     }
     #[cfg(all(target_os = "mochios", feature = "webkit-engine"))]
     {
         match linked_api().and_then(native::Native::start) {
             Ok(engine) => return Box::new(engine),
-            Err(error) => eprintln!("Terra: {error}"),
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Terra: {error}");
+            }
         }
     }
     Box::new(Unavailable)

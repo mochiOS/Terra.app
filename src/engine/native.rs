@@ -1,5 +1,6 @@
 //! Terra's worker-backed client for the independently installed WebKit library.
 //! Painting only reads retained frames. All C API calls stay on one worker.
+use std::io::Write as _;
 use super::abi::*;
 use super::{Command, Engine, Event, Features, NavigationId, Security, TabId};
 use appcore::prelude::*;
@@ -375,7 +376,7 @@ impl Drop for Native {
             if worker.is_finished() {
                 let _ = worker.join();
             } else {
-                eprintln!("Terra: engine shutdown exceeded its deadline.");
+                let _ = writeln!(std::io::stderr(), "Terra: engine shutdown exceeded its deadline.");
             }
         }
     }
@@ -1183,7 +1184,7 @@ unsafe fn worker(
             thread::sleep(TICK);
         }
         // Keep callback memory valid if a broken engine refuses to quiesce.
-        eprintln!("Terra: WebKit did not finish shutdown; retaining callback storage.");
+        let _ = writeln!(std::io::stderr(), "Terra: WebKit did not finish shutdown; retaining callback storage.");
         Box::leak(callback);
         Box::leak(helpers);
     }
